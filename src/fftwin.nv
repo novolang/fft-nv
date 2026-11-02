@@ -1,9 +1,6 @@
 // fftwin — the window functions, which are what stops a spectrum from
 // being a lie.
 //
-// Every body is a `todo()`.  The signatures are the design, and the
-// compiler checks them as claims; see the README for the stamp.
-//
 // WHY A WINDOW IS NOT OPTIONAL.  The DFT assumes the buffer it is given
 // repeats forever.  A recording sliced into windows almost never joins
 // up at the seam, and the discontinuity there is a step — which has
@@ -40,6 +37,59 @@
 // has cost people real time.  Here it is an explicit `periodic: Bool`
 // on every call, with no default, because there is no answer that is
 // right for both callers.
+
+// ── private helpers ──────────────────────────────────────────────────
+
+use fftfault
+
+// The modified Bessel function of the first kind, order zero, by its
+// series,
+//
+//     I0(x) = sum over k of ((x/2)^(2k) / (k!)^2)
+//
+// which is the definition a Kaiser window borrows and the only place
+// this package needs a special function at all.  The terms grow to a
+// peak near `k = x/2` and fall off factorially after it, so a fixed
+// sixty-four of them settles the sum to the last bit of a Float for
+// every beta a window is made with — 20, the top of the useful range,
+// peaks at the tenth term.  Nothing here refuses a larger beta; a beta
+// of 100 is a legal window that no one wants.
+@tier(app)
+fn bessel_i0(x: Float) -> Float
+    let half = 0.5 * x
+    var term = 1.0
+    var total = 1.0
+    var k = 1
+    while k <= 64
+        term = term * (half / k as Float) * (half / k as Float)
+        total = total + term
+        k = k + 1
+    total
+
+// One coefficient, at the position `i` of a window whose sampling
+// denominator is `denom`.
+//
+// Every window here is a function of `u = i / denom` alone, and the
+// sampling question in the module comment is entirely the choice of
+// `denom`: `points` for the periodic one, `points - 1` for the
+// symmetric one.  That is the whole of the difference, and it is why
+// the two are one argument rather than two code paths.
+@tier(app)
+fn coefficient_at(w: FftWindow, beta: Float, i: Int, denom: Float) -> Float
+    let u = i as Float / denom
+    let turn = 2.0 * math.pi() * u
+    match w
+        FftRectangular => 1.0
+        FftHann        => 0.5 - 0.5 * math.cos(turn)
+        FftHamming     => 0.54 - 0.46 * math.cos(turn)
+        FftBlackman    => 0.42 - 0.5 * math.cos(turn) + 0.08 * math.cos(2.0 * turn)
+        FftKaiser(_)   =>
+            // The Kaiser shape: `t` runs from -1 at the first sample to
+            // +1 at the last, and the window is `I0(beta * sqrt(1 -
+            // t*t)) / I0(beta)` — a bump whose width is set by beta and
+            // whose ends are `1 / I0(beta)` rather than zero.
+            let t = 2.0 * u - 1.0
+            bessel_i0(beta * math.sqrt(1.0 - t * t)) / bessel_i0(beta)
 
 // FftWindow names a taper and carries whatever parameter it has.
 //
@@ -83,8 +133,27 @@ pub enum FftWindow
 //         Ok(w)  => println("${w[0]}")   // 0 — the taper starts at zero
 //         Err(e) => println(e.message())
 // ```
-pub fn coefficients(w: FftWindow, points: Int, periodic: Bool) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftwin.coefficients")
+pub @tier(app)
+fn coefficients(w: FftWindow, points: Int, periodic: Bool) -> Result<[Float], FftFault> []
+    if points < 1
+        return Err(FftBadWindowLength(points))
+    let beta = match w
+        FftKaiser(b) => b
+        _            => 0.0
+    // Negative only: a beta of zero is the rectangular window, which is
+    // a window like any other, and a large one is a legal choice.
+    if beta < 0.0
+        return Err(FftBadBeta(beta))
+    // A single sample has no shape to taper, and the symmetric sampling
+    // would divide by `points - 1` to say so.  One is what scipy
+    // answers, and it is the only coefficient a length of one can have.
+    if points == 1
+        return Ok([1.0])
+    let denom = if periodic
+        points as Float
+    else
+        (points - 1) as Float
+    Ok([coefficient_at(w, beta, i, denom) for i in 0..points])
 
 // The samples multiplied by the window, element by element.
 //
@@ -103,8 +172,15 @@ pub fn coefficients(w: FftWindow, points: Int, periodic: Bool) -> Result<[Float]
 //         Ok(x)  => println("${x[0]}")   // 0
 //         Err(e) => println(e.message())
 // ```
-pub fn apply(w: FftWindow, samples: [Float], periodic: Bool) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftwin.apply")
+pub @tier(app)
+fn apply(w: FftWindow, samples: [Float], periodic: Bool) -> Result<[Float], FftFault> []
+    let points = list.len(samples)
+    // The window is computed at the LENGTH OF THE SAMPLES, which is the
+    // entire reason this takes a window rather than a coefficient list:
+    // a caller who holds coefficients from a previous length cannot get
+    // this wrong, because they never hold any.
+    let win = coefficients(w, points, periodic)!
+    Ok([samples[i] * win[i] for i in 0..points])
 
 // The sum of the window's coefficients, which is what a power spectrum
 // has to divide by.
@@ -115,8 +191,16 @@ pub fn apply(w: FftWindow, samples: [Float], periodic: Bool) -> Result<[Float], 
 //
 // This is COHERENT gain, the right correction for the amplitude of a
 // TONE.  `noise_gain` is the other one.
-pub fn coherent_gain(w: FftWindow, points: Int, periodic: Bool) -> Result<Float, FftFault> []
-    todo("fft-nv.fftwin.coherent_gain")
+pub @tier(app)
+fn coherent_gain(w: FftWindow, points: Int, periodic: Bool) -> Result<Float, FftFault> []
+    let win = coefficients(w, points, periodic)!
+    // Summed in order, which for these coefficients is well enough
+    // conditioned that a wider accumulator would not change the answer
+    // a caller sees in a Float.
+    var total = 0.0
+    for c in win
+        total = total + c
+    Ok(total)
 
 // The sum of the SQUARES of the window's coefficients, which is what a
 // noise power density has to divide by.
@@ -126,8 +210,13 @@ pub fn coherent_gain(w: FftWindow, points: Int, periodic: Bool) -> Result<Float,
 // sum of squares — and a package that offered only one would be wrong
 // for half its callers without saying so.  Both are here, both are
 // named for what they correct, and the README says which to use when.
-pub fn noise_gain(w: FftWindow, points: Int, periodic: Bool) -> Result<Float, FftFault> []
-    todo("fft-nv.fftwin.noise_gain")
+pub @tier(app)
+fn noise_gain(w: FftWindow, points: Int, periodic: Bool) -> Result<Float, FftFault> []
+    let win = coefficients(w, points, periodic)!
+    var total = 0.0
+    for c in win
+        total = total + c * c
+    Ok(total)
 
 // The window's name, for a legend or a log line.
 //
@@ -142,5 +231,13 @@ pub fn noise_gain(w: FftWindow, points: Int, periodic: Bool) -> Result<Float, Ff
 // fn main() [io]
 //     println(fftwin.name(FftHann))   // hann
 // ```
-pub fn name(w: FftWindow) -> Str []
-    todo("fft-nv.fftwin.name")
+pub @tier(app)
+fn name(w: FftWindow) -> Str []
+    match w
+        FftRectangular => "rectangular"
+        FftHann        => "hann"
+        FftHamming     => "hamming"
+        FftBlackman    => "blackman"
+        // scipy renders the parameterised window with its parameter in
+        // brackets, which is what a legend wants for one of these.
+        FftKaiser(b)   => "kaiser(${b})"

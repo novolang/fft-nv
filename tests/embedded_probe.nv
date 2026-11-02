@@ -14,13 +14,21 @@
 // frequency a threshold can watch for, and the whole pipeline is a
 // fixed-size buffer, six stages of butterflies and a comparison.
 //
-// It BUILDS; it does not run.  Every function it calls is a `todo()`
-// today, so a device that executed this would panic on the first line
-// of `main`.  What is being checked is the tier: `--target=nrf52-qemu`
-// stamps `@tier(embedded)` on every function it compiles, so the
-// checker walks the module and refuses a list literal, a `Str`
-// concatenation or an unbounded `while` wherever the implementation
-// later puts one.
+// It BUILDS, and what is being checked is the tier: the compiler
+// stamps `@tier(embedded)` on every function it compiles for the
+// target, so the checker walks the module and refuses a list literal, a
+// `Str` concatenation or an unbounded `while` wherever one appears.
+//
+// It also RUNS, and says one thing when it does.  Every body below has
+// landed, so the pipeline is real arithmetic on the emulated board —
+// and the peak it finds is written to the console as a fixed string,
+// because that is the one kind of output a device gets for free:
+// formatting the bin NUMBER would build a `Str`, and building one is
+// what this probe exists to prove the transform path does not do.  The
+// window is a two-cycle sense pattern in a 64-point buffer, so the
+// energy sits in bin 16, and the line says so or says it does not.
+// The memory report says the rest: `arena, provable 0 B` over a program
+// that transformed two windows on the stack.
 //
 // `fftplan`, `fftcx`, `fftreal`, `fftwin`, `fftspec` AND `fft2d` ARE
 // NOT USED HERE, and that is the split rather than a convenience: they
@@ -112,6 +120,17 @@ fn main() [hw]
     let dc: Float = fftfix.c64_power_at(buf, 0)
     let re0: Float = fftfix.c64_re_at(buf, 0)
     let im0: Float = fftfix.c64_im_at(buf, 0)
+
+    // The one run-time check, and the only line of output: the sense
+    // pattern alternates every two samples, so in a 64-point buffer its
+    // energy is in bin 16.  A bit-reversal index one bit wide, a
+    // twiddle read off by a stage or a butterfly that conjugates the
+    // wrong way all move it, and a fixed string is the only thing a
+    // device can say about it without allocating.
+    if peak == 16
+        hal.uart.write("fft-nv: 64-point peak at bin 16\n")
+    else
+        hal.uart.write("fft-nv: 64-point peak NOT at bin 16\n")
 
     // And the round trip, which is what a device doing a filter runs:
     // forward, edit, inverse.

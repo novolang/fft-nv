@@ -1,8 +1,5 @@
 // fft2d — the two-dimensional transform, over ndarray-nv matrices.
 //
-// Every body is a `todo()`.  The signatures are the design, and the
-// compiler checks them as claims; see the README for the stamp.
-//
 // WHY THIS MODULE TAKES `NdFloat` WHERE `fftcx` TAKES `[Float]`.  A 2-D
 // transform IS rows then columns: transform every row of the matrix,
 // then transform every column of the result.  So the row and column
@@ -31,6 +28,117 @@
 // transforming a stack of images of one size builds them once.
 
 use ndfloat
+use fftplan
+use fftfault
+
+// ── private helpers ──────────────────────────────────────────────────
+
+// An array over a flat list at these dims.  Every caller here passes
+// back the dims it read off the array the list came from, over a list
+// of the length those dims describe, so the array layer has nothing to
+// refuse — which is what lets this module answer `FftFault` and not a
+// union of two.
+@tier(app)
+fn array_of(xs: [Float], dims: [Int]) -> NdFloat
+    ndfloat.of_list(xs, dims)!
+
+// The two real extents of a rank-2 array, or the refusal.
+@tier(app)
+fn matrix_dims(m: NdFloat) -> Result<[Int], FftFault>
+    let rank = ndfloat.rank(m)
+    if rank != 2
+        return Err(FftNotMatrix(rank))
+    // The copy is not decoration: `dims` is a field of an `NdShape`, and
+    // a caller handed the field itself could write into the shape of an
+    // array it does not own.
+    Ok(ndfloat.shape(m).dims[:])
+
+// The `[r, c]` of a rank-3 array whose trailing axis is the two parts
+// of a complex number — the shape `of_real` builds and every other
+// function here expects.
+@tier(app)
+fn complex_dims(m: NdFloat) -> Result<[Int], FftFault>
+    let rank = ndfloat.rank(m)
+    if rank != 3
+        return Err(FftNotMatrix(rank))
+    let dims = ndfloat.shape(m).dims
+    if list.get(dims, 2) != 2
+        // Rank three and still not a complex matrix: a trailing axis of
+        // three is a colour image, and the rank is all this refusal has
+        // to report.
+        return Err(FftNotMatrix(rank))
+    Ok([list.get(dims, 0), list.get(dims, 1)])
+
+// The transform along one axis, unscaled, over the flat buffer.
+//
+// One loop for both axes, because a row and a column are the same
+// gather with two different numbers: how far apart two vectors start
+// (`lead`) and how far apart two elements of one vector are (`step`).
+// A row is `c` complex numbers with step one and lead `c`; a column is
+// `r` of them with step `c` and lead one.  Gathering into a vector and
+// scattering back is what lets the 1-D kernel take a buffer it can
+// walk, rather than teaching it strides it would pay for on every
+// call.
+@tier(app)
+fn axis_run(p: FftPlan, m: NdFloat, axis: Int, norm: FftNorm,
+            forward: Bool) -> Result<NdFloat, FftFault> []
+    let dims = complex_dims(m)!
+    let r = list.get(dims, 0)
+    let c = list.get(dims, 1)
+    if axis < 0 or axis > 1
+        // The rank reported is the matrix's OWN two axes, not the
+        // three an `NdFloat` of complex numbers has: an axis is a
+        // thing a caller picks between 0 and 1, and the trailing axis
+        // of two is not one of them.  See the module comment.
+        return Err(FftBadAxis(axis, 2))
+    let points = if axis == 1
+        c
+    else
+        r
+    if fftplan.len(p) != points
+        return Err(FftLengthMismatch(fftplan.len(p), points))
+    let count = if axis == 1
+        r
+    else
+        c
+    let lead = if axis == 1
+        c
+    else
+        1
+    let step = if axis == 1
+        1
+    else
+        c
+    let src = ndfloat.to_list(m)
+    var out = list.map(0..list.len(src), i => 0.0)
+    for v in 0..count
+        var seg = list.map(0..2 * points, i => 0.0)
+        for i in 0..points
+            let at = 2 * (v * lead + i * step)
+            seg[2 * i] = src[at]
+            seg[2 * i + 1] = src[at + 1]
+        let done = fftplan.run(p, seg, forward)
+        for i in 0..points
+            let at = 2 * (v * lead + i * step)
+            out[at] = done[2 * i]
+            out[at + 1] = done[2 * i + 1]
+    let k = fftplan.scale(norm, points, forward)
+    Ok(array_of([x * k for x in out], ndfloat.shape(m).dims))
+
+// The flat buffer rotated so that element `(i, j)` comes from
+// `(i - row_shift, j - col_shift)`, both modulo the extent.
+@tier(app)
+fn rolled(xs: [Float], r: Int, c: Int, row_shift: Int, col_shift: Int) -> [Float]
+    var out = list.map(0..list.len(xs), i => 0.0)
+    for i in 0..r
+        let si = ((i - row_shift) % r + r) % r
+        for j in 0..c
+            let sj = ((j - col_shift) % c + c) % c
+            let src = (si * c + sj) * 2
+            let dst = (i * c + j) * 2
+            out[dst] = xs[src]
+            out[dst + 1] = xs[src + 1]
+    out
 
 // A complex matrix from a real one: shape `[r, c]` becomes `[r, c, 2]`
 // with every imaginary part zero.
@@ -49,16 +157,32 @@ use ndfloat
 //                 Err(e) => println(e.message())
 //         Err(e) => println(e.message())
 // ```
-pub fn of_real(m: NdFloat) -> Result<NdFloat, FftFault> []
-    todo("fft-nv.fft2d.of_real")
+pub @tier(app)
+fn of_real(m: NdFloat) -> Result<NdFloat, FftFault> []
+    let dims = matrix_dims(m)!
+    let r = list.get(dims, 0)
+    let c = list.get(dims, 1)
+    let src = ndfloat.to_list(m)
+    var out = list.map(0..2 * r * c, i => 0.0)
+    for i in 0..r * c
+        out[2 * i] = src[i]
+    Ok(array_of(out, [r, c, 2]))
 
 // The real part of a complex matrix: shape `[r, c, 2]` back to
 // `[r, c]`.
 //
 // `FftNotMatrix` for an array that is not rank 3 with a trailing axis
 // of 2.
-pub fn real_part(m: NdFloat) -> Result<NdFloat, FftFault> []
-    todo("fft-nv.fft2d.real_part")
+pub @tier(app)
+fn real_part(m: NdFloat) -> Result<NdFloat, FftFault> []
+    let dims = complex_dims(m)!
+    let r = list.get(dims, 0)
+    let c = list.get(dims, 1)
+    let src = ndfloat.to_list(m)
+    var out = list.map(0..r * c, i => 0.0)
+    for i in 0..r * c
+        out[i] = src[2 * i]
+    Ok(array_of(out, [r, c]))
 
 // The forward 2-D transform of a complex matrix of shape `[r, c, 2]`.
 //
@@ -87,15 +211,43 @@ pub fn real_part(m: NdFloat) -> Result<NdFloat, FftFault> []
 //                 Err(e) => println(e.message())
 //         Err(e) => println(e.message())
 // ```
-pub fn forward(row_plan: FftPlan, col_plan: FftPlan, m: NdFloat,
-               norm: FftNorm) -> Result<NdFloat, FftFault> []
-    todo("fft-nv.fft2d.forward")
+pub @tier(app)
+fn forward(row_plan: FftPlan, col_plan: FftPlan, m: NdFloat,
+           norm: FftNorm) -> Result<NdFloat, FftFault> []
+    let dims = complex_dims(m)!
+    let r = list.get(dims, 0)
+    let c = list.get(dims, 1)
+    // `rows` is the matrix's own count of rows and the column plan
+    // transforms a column, so those two are the pair that has to agree;
+    // `cols` and the row plan are the other.  All four are named
+    // because a caller reading the message needs to know which of the
+    // two plans is the wrong size.
+    if fftplan.len(col_plan) != r or fftplan.len(row_plan) != c
+        return Err(FftShapeMismatch(fftplan.len(col_plan), fftplan.len(row_plan), r, c))
+    // Rows and then columns, each unscaled, and the convention applied
+    // ONCE at the end.  That is the whole subtlety of a 2-D
+    // normalisation: the transform is of `r * c` points even though it
+    // is two passes, so it is `fftplan.scale(norm, r * c, forward)` and
+    // not the product of two one-dimensional scales.
+    let rows_done = axis_run(row_plan, m, 1, FftNormNone, true)!
+    let cols_done = axis_run(col_plan, rows_done, 0, FftNormNone, true)!
+    let k = fftplan.scale(norm, r * c, true)
+    Ok(array_of([x * k for x in ndfloat.to_list(cols_done)], ndfloat.shape(m).dims))
 
 // The inverse 2-D transform.  The same plan pair and the same shape
 // rules.
-pub fn inverse(row_plan: FftPlan, col_plan: FftPlan, m: NdFloat,
-               norm: FftNorm) -> Result<NdFloat, FftFault> []
-    todo("fft-nv.fft2d.inverse")
+pub @tier(app)
+fn inverse(row_plan: FftPlan, col_plan: FftPlan, m: NdFloat,
+           norm: FftNorm) -> Result<NdFloat, FftFault> []
+    let dims = complex_dims(m)!
+    let r = list.get(dims, 0)
+    let c = list.get(dims, 1)
+    if fftplan.len(col_plan) != r or fftplan.len(row_plan) != c
+        return Err(FftShapeMismatch(fftplan.len(col_plan), fftplan.len(row_plan), r, c))
+    let rows_done = axis_run(row_plan, m, 1, FftNormNone, false)!
+    let cols_done = axis_run(col_plan, rows_done, 0, FftNormNone, false)!
+    let k = fftplan.scale(norm, r * c, false)
+    Ok(array_of([x * k for x in ndfloat.to_list(cols_done)], ndfloat.shape(m).dims))
 
 // The transform along ONE axis of a complex matrix, leaving the other
 // alone.
@@ -107,22 +259,32 @@ pub fn inverse(row_plan: FftPlan, col_plan: FftPlan, m: NdFloat,
 // transpose twice to get it.
 //
 // `FftBadAxis` for an axis outside 0 or 1.
-pub fn forward_axis(p: FftPlan, m: NdFloat, axis: Int,
-                    norm: FftNorm) -> Result<NdFloat, FftFault> []
-    todo("fft-nv.fft2d.forward_axis")
+pub @tier(app)
+fn forward_axis(p: FftPlan, m: NdFloat, axis: Int, norm: FftNorm) -> Result<NdFloat, FftFault> []
+    axis_run(p, m, axis, norm, true)
 
 // The inverse transform along one axis.
-pub fn inverse_axis(p: FftPlan, m: NdFloat, axis: Int,
-                    norm: FftNorm) -> Result<NdFloat, FftFault> []
-    todo("fft-nv.fft2d.inverse_axis")
+pub @tier(app)
+fn inverse_axis(p: FftPlan, m: NdFloat, axis: Int, norm: FftNorm) -> Result<NdFloat, FftFault> []
+    axis_run(p, m, axis, norm, false)
 
 // The magnitude of every element of a complex matrix: `[r, c, 2]` to
 // `[r, c]`.
 //
 // What an image of a 2-D spectrum is drawn from, and the 2-D twin of
 // `fftspec.magnitude`.
-pub fn magnitude(m: NdFloat) -> Result<NdFloat, FftFault> []
-    todo("fft-nv.fft2d.magnitude")
+pub @tier(app)
+fn magnitude(m: NdFloat) -> Result<NdFloat, FftFault> []
+    let dims = complex_dims(m)!
+    let r = list.get(dims, 0)
+    let c = list.get(dims, 1)
+    let src = ndfloat.to_list(m)
+    var out = list.map(0..r * c, i => 0.0)
+    for i in 0..r * c
+        let re = src[2 * i]
+        let im = src[2 * i + 1]
+        out[i] = math.sqrt(re * re + im * im)
+    Ok(array_of(out, [r, c]))
 
 // The 2-D spectrum rotated so that the zero-frequency element is in the
 // middle.
@@ -131,15 +293,29 @@ pub fn magnitude(m: NdFloat) -> Result<NdFloat, FftFault> []
 // 2-D spectrum into the centred picture everybody recognises.
 //
 // `FftNotMatrix` for the wrong rank.
-pub fn fftshift(m: NdFloat) -> Result<NdFloat, FftFault> []
-    todo("fft-nv.fft2d.fftshift")
+pub @tier(app)
+fn fftshift(m: NdFloat) -> Result<NdFloat, FftFault> []
+    let dims = complex_dims(m)!
+    let r = list.get(dims, 0)
+    let c = list.get(dims, 1)
+    // Half of each extent, rounded down, as the 1-D shift is.
+    Ok(array_of(rolled(ndfloat.to_list(m), r, c, r / 2, c / 2),
+                ndfloat.shape(m).dims))
 
 // The inverse of `fftshift` over both axes.
 //
 // A separate function for the same reason the 1-D pair is: an odd
 // extent shifts by a different amount in each direction.
-pub fn ifftshift(m: NdFloat) -> Result<NdFloat, FftFault> []
-    todo("fft-nv.fft2d.ifftshift")
+pub @tier(app)
+fn ifftshift(m: NdFloat) -> Result<NdFloat, FftFault> []
+    let dims = complex_dims(m)!
+    let r = list.get(dims, 0)
+    let c = list.get(dims, 1)
+    // The same rotations the other way, for the same reason the 1-D
+    // pair is two functions: at an odd extent the two are not the
+    // negative of one another.
+    Ok(array_of(rolled(ndfloat.to_list(m), r, c, 0 - r / 2, 0 - c / 2),
+                ndfloat.shape(m).dims))
 
 // The shape a complex matrix has, as its real row and column counts.
 //
@@ -159,5 +335,6 @@ pub fn ifftshift(m: NdFloat) -> Result<NdFloat, FftFault> []
 //                 Err(e) => println(e.message())
 //         Err(e) => println(e.message())
 // ```
-pub fn complex_shape(m: NdFloat) -> Result<[Int], FftFault> []
-    todo("fft-nv.fft2d.complex_shape")
+pub @tier(app)
+fn complex_shape(m: NdFloat) -> Result<[Int], FftFault> []
+    complex_dims(m)

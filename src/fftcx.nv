@@ -1,9 +1,6 @@
 // fftcx — the complex transform, forward and inverse, over an
 // interleaved buffer.
 //
-// Every body is a `todo()`.  The signatures are the design, and the
-// compiler checks them as claims; see the README for the stamp.
-//
 // THE BUFFER IS AN INTERLEAVED `[Float]`, NOT AN `NdFloat`, and that is
 // a decision the plan asked for explicitly.  `[re0, im0, re1, im1, …]`,
 // `2 * points` floats.
@@ -48,6 +45,57 @@
 // caller who DOES keep the old binding gets a copy, which is the
 // honest cost of having asked for both.
 
+use fftplan
+use fftfault
+
+// ── private helpers ──────────────────────────────────────────────────
+
+// The transform's answer after the normalisation: the same list when
+// the factor is one, which is FFTW's direction and the common case of
+// an unscaled spectrum, and a scaled copy otherwise.
+//
+// The transform itself always answers an UNSCALED buffer and every
+// entry point here multiplies by `fftplan.scale`; that is what keeps
+// the four conventions in one place instead of four.
+@tier(app)
+fn normalise(var buf: [Float], k: Float) -> [Float]
+    if k == 1.0
+        return buf
+    list.map(buf, x => x * k)
+
+// The plan's length checked against the buffer's, and the odd float
+// count refused FIRST.
+//
+// The order is the message: a caller who passed a real-valued buffer to
+// a complex transform has an odd number of floats, and "three floats is
+// half a complex number short" says the actual mistake where "the plan
+// is for four points" would send them looking at the plan.
+@tier(app)
+fn checked_points(p: FftPlan, buf: [Float]) -> Result<Int, FftFault>
+    let floats = list.len(buf)
+    if floats % 2 != 0
+        return Err(FftOddInterleave(floats))
+    let points = floats / 2
+    if points != fftplan.len(p)
+        return Err(FftLengthMismatch(fftplan.len(p), points))
+    Ok(points)
+
+// The odd float count and the planless power-of-two refusal, shared by
+// the two convenience entry points.
+@tier(app)
+fn radix2_points(buf: [Float]) -> Result<Int, FftFault>
+    let floats = list.len(buf)
+    if floats % 2 != 0
+        return Err(FftOddInterleave(floats))
+    let points = floats / 2
+    if points <= 0
+        return Err(FftZeroLength(points))
+    if not fftplan.is_power_of_two(points)
+        return Err(FftNotPowerOfTwo(points))
+    Ok(points)
+
+// ── the transforms ───────────────────────────────────────────────────
+
 // The forward discrete Fourier transform.
 //
 // `buf` is `2 * fftplan.len(p)` floats, interleaved; the answer is the
@@ -73,8 +121,11 @@
 //                 Err(e)  => println(e.message())
 //         Err(e) => println(e.message())
 // ```
-pub fn forward(p: FftPlan, buf: [Float], norm: FftNorm) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftcx.forward")
+pub @tier(app)
+fn forward(p: FftPlan, buf: [Float], norm: FftNorm) -> Result<[Float], FftFault> []
+    let points = checked_points(p, buf)!
+    var out = fftplan.run(p, buf, true)
+    Ok(normalise(var out, fftplan.scale(norm, points, true)))
 
 // The inverse discrete Fourier transform.
 //
@@ -85,8 +136,11 @@ pub fn forward(p: FftPlan, buf: [Float], norm: FftNorm) -> Result<[Float], FftFa
 // `inverse(p, forward(p, x, FftNormNone), FftNormBackward)` is `x` to
 // within rounding, and that round trip is the test every
 // implementation of this owes.
-pub fn inverse(p: FftPlan, buf: [Float], norm: FftNorm) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftcx.inverse")
+pub @tier(app)
+fn inverse(p: FftPlan, buf: [Float], norm: FftNorm) -> Result<[Float], FftFault> []
+    let points = checked_points(p, buf)!
+    var out = fftplan.run(p, buf, false)
+    Ok(normalise(var out, fftplan.scale(norm, points, false)))
 
 // The forward transform of a length that is a power of two, without a
 // plan.
@@ -105,13 +159,21 @@ pub fn inverse(p: FftPlan, buf: [Float], norm: FftNorm) -> Result<[Float], FftFa
 //         Ok(out) => println("${out.len()}")   // 4
 //         Err(e)  => println(e.message())
 // ```
-pub fn forward_radix2(buf: [Float], norm: FftNorm) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftcx.forward_radix2")
+pub @tier(app)
+fn forward_radix2(buf: [Float], norm: FftNorm) -> Result<[Float], FftFault> []
+    let points = radix2_points(buf)!
+    let p = fftplan.of_len(points)!
+    var out = fftplan.run(p, buf, true)
+    Ok(normalise(var out, fftplan.scale(norm, points, true)))
 
 // The inverse transform of a power-of-two length, without a plan.  The
 // same convenience and the same caution as `forward_radix2`.
-pub fn inverse_radix2(buf: [Float], norm: FftNorm) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftcx.inverse_radix2")
+pub @tier(app)
+fn inverse_radix2(buf: [Float], norm: FftNorm) -> Result<[Float], FftFault> []
+    let points = radix2_points(buf)!
+    let p = fftplan.of_len(points)!
+    var out = fftplan.run(p, buf, false)
+    Ok(normalise(var out, fftplan.scale(norm, points, false)))
 
 // An interleaved complex buffer built from separate real and imaginary
 // lists.
@@ -128,18 +190,34 @@ pub fn inverse_radix2(buf: [Float], norm: FftNorm) -> Result<[Float], FftFault> 
 //         Ok(b)  => println("${b.len()}")   // 4
 //         Err(e) => println(e.message())
 // ```
-pub fn interleave(re: [Float], im: [Float]) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftcx.interleave")
+pub @tier(app)
+fn interleave(re: [Float], im: [Float]) -> Result<[Float], FftFault> []
+    let points = list.len(re)
+    if list.len(im) != points
+        return Err(FftLengthMismatch(points, list.len(im)))
+    var out = list.map(0..2 * points, i => 0.0)
+    for i in 0..points
+        out[2 * i] = re[i]
+        out[2 * i + 1] = im[i]
+    Ok(out)
 
 // The real parts of an interleaved buffer.
 //
 // `FftOddInterleave` for a buffer with an odd number of floats.
-pub fn real_parts(buf: [Float]) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftcx.real_parts")
+pub @tier(app)
+fn real_parts(buf: [Float]) -> Result<[Float], FftFault> []
+    let floats = list.len(buf)
+    if floats % 2 != 0
+        return Err(FftOddInterleave(floats))
+    Ok([buf[2 * i] for i in 0..floats / 2])
 
 // The imaginary parts of an interleaved buffer.
-pub fn imag_parts(buf: [Float]) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftcx.imag_parts")
+pub @tier(app)
+fn imag_parts(buf: [Float]) -> Result<[Float], FftFault> []
+    let floats = list.len(buf)
+    if floats % 2 != 0
+        return Err(FftOddInterleave(floats))
+    Ok([buf[2 * i + 1] for i in 0..floats / 2])
 
 // An interleaved complex buffer from real samples, with every imaginary
 // part zero.
@@ -150,8 +228,13 @@ pub fn imag_parts(buf: [Float]) -> Result<[Float], FftFault> []
 // caller wants the full spectrum anyway.
 //
 // Total: every list of floats is a list of real samples.
-pub fn of_real(samples: [Float]) -> [Float] []
-    todo("fft-nv.fftcx.of_real")
+pub @tier(app)
+fn of_real(samples: [Float]) -> [Float] []
+    let points = list.len(samples)
+    var out = list.map(0..2 * points, i => 0.0)
+    for i in 0..points
+        out[2 * i] = samples[i]
+    out
 
 // The element-wise product of two interleaved complex buffers.
 //
@@ -162,13 +245,32 @@ pub fn of_real(samples: [Float]) -> [Float] []
 // exactly the loop an interleaved layout invites getting wrong.
 //
 // `FftLengthMismatch` when the two buffers differ.
-pub fn mul_spectra(left: [Float], right: [Float]) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftcx.mul_spectra")
+pub @tier(app)
+fn mul_spectra(left: [Float], right: [Float]) -> Result<[Float], FftFault> []
+    let floats = list.len(left)
+    if list.len(right) != floats
+        return Err(FftLengthMismatch(floats, list.len(right)))
+    var out = list.map(0..floats, i => 0.0)
+    for k in 0..floats / 2
+        let ar = left[2 * k]
+        let ai = left[2 * k + 1]
+        let br = right[2 * k]
+        let bi = right[2 * k + 1]
+        out[2 * k] = ar * br - ai * bi
+        out[2 * k + 1] = ar * bi + ai * br
+    Ok(out)
 
 // The complex conjugate of an interleaved buffer: every imaginary part
 // negated.
 //
 // The other half of a correlation, and the operation that turns a
 // forward plan into an inverse one.
-pub fn conjugate(buf: [Float]) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftcx.conjugate")
+pub @tier(app)
+fn conjugate(buf: [Float]) -> Result<[Float], FftFault> []
+    let floats = list.len(buf)
+    if floats % 2 != 0
+        return Err(FftOddInterleave(floats))
+    var out = list.map(0..floats, i => buf[i])
+    for k in 0..floats / 2
+        out[2 * k + 1] = 0.0 - buf[2 * k + 1]
+    Ok(out)

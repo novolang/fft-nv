@@ -1,9 +1,6 @@
 // fftreal — the real-input transform, which answers half a spectrum
 // because the other half is a copy.
 //
-// Every body is a `todo()`.  The signatures are the design, and the
-// compiler checks them as claims; see the README for the stamp.
-//
 // WHY HALF.  The DFT of a real signal is conjugate-symmetric: bin
 // `n - k` is the complex conjugate of bin `k`.  So the second half of
 // the output carries no information the first half does not, and
@@ -26,6 +23,116 @@
 // refusal is `FftNotPowerOfTwo`'s neighbour rather than a silent
 // widening.
 
+use fftplan
+use fftfault
+
+// ── private helpers ──────────────────────────────────────────────────
+
+// The transform's answer after the normalisation: the same list when
+// the factor is one, and a scaled copy otherwise.  `fftcx` has the same
+// two lines; a private helper is not worth reaching across a module
+// for.
+@tier(app)
+fn scaled(var buf: [Float], k: Float) -> [Float]
+    if k == 1.0
+        return buf
+    list.map(buf, x => x * k)
+
+// The half-length transform unpacked into the half spectrum.
+//
+// The samples are folded into complex ones first — `z[j] = x[2j] +
+// i * x[2j+1]`, which is why a "real" transform still runs a complex
+// one — and one `m`-point transform of `z` carries both halves of the
+// signal.  The even samples came in through the real part and the odd
+// ones through the imaginary part, so they separate by symmetry:
+//
+//     E[k] = (Z[k] + conj(Z[(m-k) mod m])) / 2
+//     O[k] = (Z[k] - conj(Z[(m-k) mod m])) / (2i)
+//
+// `Z[(m-k) mod m]` is the wrap that puts `Z[0]` beside itself at
+// `k = 0` where `Z[m]` does not exist.  What is left is the even/odd
+// recombination,
+//
+//     X[k] = E[k] + W_n^k * O[k]
+//
+// for `k` below `m` — and the bin no half-length transform holds, the
+// Nyquist bin, which is `X[m] = E[0] - O[0]`.
+@tier(app)
+fn unpack(zh: [Float], p: FftPlan, m: Int) -> [Float]
+    var out = list.map(0..2 * (m + 1), i => 0.0)
+    for k in 0..m
+        let jj = (m - k) % m
+        let ar = zh[2 * k]
+        let ai = zh[2 * k + 1]
+        let br = zh[2 * jj]
+        let bi = zh[2 * jj + 1]
+        // E, and the difference `A - conj(B)` whose half is `O`.
+        let ere = 0.5 * (ar + br)
+        let eim = 0.5 * (ai - bi)
+        let dre = ar - br
+        let dim = ai + bi
+        // Dividing by `2i` is half a quarter turn the other way round:
+        // `O = (im / 2, -re / 2)`.
+        let ore = 0.5 * dim
+        let oim = 0.0 - 0.5 * dre
+        // `W_n^k`, out of the plan's own roots of unity.  Every plan
+        // carries them — a Bluestein plan in front of its other tables
+        // — which is what keeps a real transform from computing
+        // trigonometry the plan has already paid for.
+        let wr = p.twiddles[2 * k]
+        let wi = p.twiddles[2 * k + 1]
+        out[2 * k] = ere + (wr * ore - wi * oim)
+        out[2 * k + 1] = eim + (wr * oim + wi * ore)
+    // `Z[0]` is the even sum in its real part and the odd sum in its
+    // imaginary part, so `E[0]` and `O[0]` are those two numbers and
+    // the bin above the last one the loop wrote is their difference.
+    out[2 * m] = zh[0] - zh[1]
+    out[2 * m + 1] = 0.0
+    out
+
+// The half spectrum folded back into a complex buffer: the inverse
+// transform's first step.
+//
+// The derivation above reads forwards.  Given `X[k]` and `X[m+k]`,
+// which for a real signal is `conj(X[m-k])`, the two halves are
+// `E = (X[k] + conj(X[m-k])) / 2` and
+// `O = (X[k] - conj(X[m-k])) / (2 * W_n^k)`, and the packing is
+// `Z[k] = E[k] + i * O[k]`.  Dividing by `W_n^k` is multiplying by its
+// conjugate and turning the result a quarter turn, which is what the
+// two assignments at the end are.
+@tier(app)
+fn repack(spectrum: [Float], p: FftPlan, m: Int) -> [Float]
+    var z = list.map(0..2 * m, i => 0.0)
+    for k in 0..m
+        // `X[m-k]` and no wrap: the half spectrum HAS a bin `m`, the
+        // Nyquist one, and pairing it with bin 0 at `k = 0` is the
+        // whole of the `E[0]`, `O[0]` case.  The wrap belongs to the
+        // unpack above, where `Z` really does stop at `m - 1`.
+        let jj = m - k
+        let akr = spectrum[2 * k]
+        var aki = spectrum[2 * k + 1]
+        let bkr = spectrum[2 * jj]
+        var bki = spectrum[2 * jj + 1]
+        // Bin 0 and bin `m` are the two bins the symmetry says are
+        // real, and at `k = 0` they are the whole pair.  A caller who
+        // edited the spectrum may have left a rounding residue in
+        // them; it is dropped here rather than spread over every
+        // sample, which is what the doc block promises.
+        if k == 0
+            aki = 0.0
+            bki = 0.0
+        let ere = 0.5 * (akr + bkr)
+        let eim = 0.5 * (aki - bki)
+        let dre = akr - bkr
+        let dim = aki + bki
+        let wr = p.twiddles[2 * k]
+        let wi = p.twiddles[2 * k + 1]
+        z[2 * k] = ere - 0.5 * (dim * wr - dre * wi)
+        z[2 * k + 1] = eim + 0.5 * (dre * wr + dim * wi)
+    z
+
+// ── the real transform ───────────────────────────────────────────────
+
 // How many complex bins the real transform of `points` real samples
 // answers: `points / 2 + 1`.
 //
@@ -38,8 +145,9 @@
 // fn main() [io]
 //     println("${fftreal.bin_count(1024)}")   // 513
 // ```
-pub fn bin_count(points: Int) -> Int []
-    todo("fft-nv.fftreal.bin_count")
+pub @tier(app)
+fn bin_count(points: Int) -> Int []
+    points / 2 + 1
 
 // The forward transform of real samples, answering the half spectrum
 // interleaved.
@@ -57,8 +165,7 @@ pub fn bin_count(points: Int) -> Int []
 //
 // ```novo
 // use fftplan
-// use fftreal
-//
+// //
 // fn main() [io]
 //     match fftplan.of_len(4)
 //         Ok(p) =>
@@ -67,8 +174,25 @@ pub fn bin_count(points: Int) -> Int []
 //                 Err(e)  => println(e.message())
 //         Err(e) => println(e.message())
 // ```
-pub fn forward(p: FftPlan, samples: [Float], norm: FftNorm) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftreal.forward")
+pub @tier(app)
+fn forward(p: FftPlan, samples: [Float], norm: FftNorm) -> Result<[Float], FftFault> []
+    let points = fftplan.len(p)
+    // The plan's parity first, because it is the plan that is wrong
+    // here and not the buffer: `fftplan` will make a plan of any size,
+    // while this entry point halves it, and half of an odd length is
+    // not a length.  See the module comment.
+    if points % 2 != 0
+        return Err(FftNotPowerOfTwo(points))
+    if list.len(samples) != points
+        return Err(FftLengthMismatch(points, list.len(samples)))
+    let m = points / 2
+    let half = fftplan.half_plan(p)
+    // The fold: even samples into the real part, odd into the
+    // imaginary, which is the whole trick.
+    var z = list.map(0..points, i => samples[i])
+    let zh = fftplan.run(half, z, true)
+    var out = unpack(zh, p, m)
+    Ok(scaled(var out, fftplan.scale(norm, points, true)))
 
 // The inverse of `forward`: a half spectrum back to real samples.
 //
@@ -81,8 +205,27 @@ pub fn forward(p: FftPlan, samples: [Float], norm: FftNorm) -> Result<[Float], F
 //
 // `inverse(p, forward(p, x, FftNormNone), FftNormBackward)` is `x` to
 // within rounding.
-pub fn inverse(p: FftPlan, spectrum: [Float], norm: FftNorm) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftreal.inverse")
+pub @tier(app)
+fn inverse(p: FftPlan, spectrum: [Float], norm: FftNorm) -> Result<[Float], FftFault> []
+    let points = fftplan.len(p)
+    if points % 2 != 0
+        return Err(FftNotPowerOfTwo(points))
+    let bins = bin_count(points)
+    let floats = list.len(spectrum)
+    if floats % 2 != 0
+        return Err(FftOddInterleave(floats))
+    if floats != 2 * bins
+        return Err(FftLengthMismatch(bins, floats / 2))
+    let m = points / 2
+    let half = fftplan.half_plan(p)
+    var z = repack(spectrum, p, m)
+    // The half-length inverse, unscaled, and the second half of the
+    // fold: `z` comes back with `m` times the samples in it, and the
+    // caller asked for a transform of `n = 2m`, so `n / m = 2` is the
+    // factor the convention's own scale does not carry.
+    let zz = fftplan.run(half, z, false)
+    var out = list.map(0..points, i => zz[i])
+    Ok(scaled(var out, 2.0 * fftplan.scale(norm, points, false)))
 
 // The frequency, in hertz, of each bin of a real transform.
 //
@@ -94,15 +237,22 @@ pub fn inverse(p: FftPlan, spectrum: [Float], norm: FftNorm) -> Result<[Float], 
 // `FftZeroLength` for a length that is.
 //
 // ```novo
-// use fftreal
-//
+// //
 // fn main() [io]
 //     match fftreal.rfftfreq(8, 8.0)
 //         Ok(f)  => println("${f[1]}")   // 1 — one hertz per bin here
 //         Err(e) => println(e.message())
 // ```
-pub fn rfftfreq(points: Int, rate: Float) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftreal.rfftfreq")
+pub @tier(app)
+fn rfftfreq(points: Int, rate: Float) -> Result<[Float], FftFault> []
+    // `not (rate > 0.0)` rather than `rate <= 0.0` so that a NaN rate
+    // is refused too: it is neither positive nor negative, and a NaN
+    // axis is worse than an error about it.
+    if not rate > 0.0
+        return Err(FftBadSampleRate(rate))
+    if points <= 0
+        return Err(FftZeroLength(points))
+    Ok([i as Float * rate / points as Float for i in 0..bin_count(points)])
 
 // The full complex spectrum reconstructed from a half one.
 //
@@ -113,8 +263,29 @@ pub fn rfftfreq(points: Int, rate: Float) -> Result<[Float], FftFault> []
 //
 // `FftLengthMismatch` when the half spectrum is not `bin_count(points)`
 // bins long.
-pub fn to_full(spectrum: [Float], points: Int) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftreal.to_full")
+pub @tier(app)
+fn to_full(spectrum: [Float], points: Int) -> Result<[Float], FftFault> []
+    if points <= 0
+        return Err(FftZeroLength(points))
+    let bins = bin_count(points)
+    let floats = list.len(spectrum)
+    if floats % 2 != 0
+        return Err(FftOddInterleave(floats))
+    if floats != 2 * bins
+        return Err(FftLengthMismatch(bins, floats / 2))
+    var out = list.map(0..2 * points, i => 0.0)
+    for k in 0..bins
+        out[2 * k] = spectrum[2 * k]
+        out[2 * k + 1] = spectrum[2 * k + 1]
+    // The half the real transform does not compute, written back in by
+    // conjugation.  `k` starts at one because bin 0's partner is
+    // itself, and stops below the Nyquist bin, which is also its own
+    // partner and is already in place.
+    for k in 1..points / 2
+        let j = points - k
+        out[2 * j] = spectrum[2 * k]
+        out[2 * j + 1] = 0.0 - spectrum[2 * k + 1]
+    Ok(out)
 
 // The half spectrum taken out of a full complex one, discarding the
 // redundant half.
@@ -124,5 +295,13 @@ pub fn to_full(spectrum: [Float], points: Int) -> Result<[Float], FftFault> []
 // for a quarter of the work.  The discarded half is NOT checked for
 // symmetry: a caller who transformed something that was not real gets
 // the first half of it, which is what they asked for.
-pub fn to_half(spectrum: [Float], points: Int) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftreal.to_half")
+pub @tier(app)
+fn to_half(spectrum: [Float], points: Int) -> Result<[Float], FftFault> []
+    if points <= 0
+        return Err(FftZeroLength(points))
+    let floats = list.len(spectrum)
+    if floats % 2 != 0
+        return Err(FftOddInterleave(floats))
+    if floats != 2 * points
+        return Err(FftLengthMismatch(points, floats / 2))
+    Ok(list.slice(spectrum, 0, 2 * bin_count(points)))

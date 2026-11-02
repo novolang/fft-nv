@@ -1,9 +1,6 @@
 // fftfix — the fixed-length radix-2 transform, which is the half of
 // this package that reaches a microcontroller.
 //
-// Every body is a `todo()`.  The signatures are the design, and the
-// compiler checks them as claims; see the README for the stamp.
-//
 // WHY A SECOND MODULE.  `fftcx`, `fftreal`, `fftwin`, `fftspec` and
 // `fft2d` speak `[Float]`, `Str` and ndarray-nv's matrices, and none of those links
 // at `@tier(embedded)`: a list is a heap allocation and the embedded
@@ -86,6 +83,18 @@ struct FftC64
     // what a window filled with `c64_with_real` holds.
     im: [Float; 64]
 
+impl FftC64
+    // One sample written into the buffer in hand.
+    //
+    // The `var self` receiver is not a style choice: an element store
+    // into a fixed-size array is E2012 everywhere else — `@value` data
+    // is immutable outside a `var self` method or a `var` parameter
+    // (SPEC 14.3) — and this is the method the two `with` functions
+    // above and the butterfly kernel below go through.
+    fn set_pair(var self, i: Int, re: Float, im: Float)
+        self.re[i] = re
+        self.im[i] = im
+
 // FftC256 is 256 complex samples, inline.  4 KB of stack, and the same
 // shape as `FftC64` at four times the width.
 pub @value
@@ -95,6 +104,120 @@ struct FftC256
     // The imaginary parts.
     im: [Float; 256]
 
+impl FftC256
+    // One sample written into the buffer in hand, for the same reason
+    // `FftC64.set_pair` exists.
+    fn set_pair(var self, i: Int, re: Float, im: Float)
+        self.re[i] = re
+        self.im[i] = im
+
+// ── private helpers ──────────────────────────────────────────────────
+
+// The twiddle factors, compiled in — as `@value` values and NOT as
+// module `const` tables, which is a tier workaround and not a style.
+//
+// A run-time index into a `const [Float; N]` is refused at the embedded
+// tier on the indexing expression itself ("constructs a list literal"),
+// the same numbers as a local `let [Float; N]` too; an inline array
+// behind a `@value` struct field is read one element at a time and
+// builds nothing, which is what a butterfly needs.  A `const` table of
+// INTEGER literals is rodata and indexes fine — floats are the ones
+// refused at the embedded tier;
+// this shape is the workaround recorded in the CHANGELOG.
+//
+// Entry `i` of a table for `n` points is `W_n^i = cos(2*pi*i/n) -
+// i*sin(2*pi*i/n)`, the same roots of unity `fftplan.twiddle_table`
+// computes — only the first half of them, because a radix-2 stage of
+// `n` points never reaches past `W_n^(n/2 - 1)`.  They are literals
+// and not a `const fn` over `math.cos`, because a device has no
+// business calling a libm function at load time or at run time, and
+// because a table of numbers in the image is the thing this module is
+// allowed to spend space on: 512 bytes here, 2 KB below, against the
+// 1 KB and 4 KB the buffers themselves cost.
+@value
+struct FftTw64
+    // The `2k`-th entry is the real part of `W_64^k`, the one after it
+    // the imaginary part.
+    t: [Float; 64]
+
+// The 64-point table as a value, built where it is used.
+fn tw64() -> FftTw64
+    FftTw64 { t: [
+    1.0, 0.0, 0.9951847266721969, -0.0980171403295606, 0.9807852804032304, -0.19509032201612825, 0.9569403357322088, -0.29028467725446233,
+    0.9238795325112867, -0.3826834323650898, 0.881921264348355, -0.47139673682599764, 0.8314696123025452, -0.5555702330196022, 0.773010453362737, -0.6343932841636455,
+    0.7071067811865476, -0.7071067811865475, 0.6343932841636455, -0.773010453362737, 0.5555702330196023, -0.8314696123025452, 0.4713967368259978, -0.8819212643483549,
+    0.38268343236508984, -0.9238795325112867, 0.29028467725446233, -0.9569403357322089, 0.19509032201612833, -0.9807852804032304, 0.09801714032956077, -0.9951847266721968,
+    6.123233995736766e-17, -1.0, -0.09801714032956065, -0.9951847266721969, -0.1950903220161282, -0.9807852804032304, -0.29028467725446216, -0.9569403357322089,
+    -0.3826834323650897, -0.9238795325112867, -0.4713967368259977, -0.881921264348355, -0.555570233019602, -0.8314696123025455, -0.6343932841636454, -0.7730104533627371,
+    -0.7071067811865475, -0.7071067811865476, -0.773010453362737, -0.6343932841636455, -0.8314696123025453, -0.5555702330196022, -0.8819212643483549, -0.47139673682599786,
+    -0.9238795325112867, -0.3826834323650899, -0.9569403357322088, -0.2902846772544624, -0.9807852804032304, -0.1950903220161286, -0.9951847266721968, -0.09801714032956083] }
+
+// The 256-point table: the same shape as `FftTw64` at four times the
+// width, and the same reason for being a `@value`.
+@value
+struct FftTw256
+    // The `2k`-th entry is the real part of `W_256^k`, the one after it
+    // the imaginary part.
+    t: [Float; 256]
+
+// The 256-point table as a value, built where it is used.
+fn tw256() -> FftTw256
+    FftTw256 { t: [
+    1.0, 0.0, 0.9996988186962042, -0.024541228522912288, 0.9987954562051724, -0.049067674327418015, 0.9972904566786902, -0.07356456359966743,
+    0.9951847266721969, -0.0980171403295606, 0.99247953459871, -0.1224106751992162, 0.989176509964781, -0.14673047445536175, 0.9852776423889412, -0.17096188876030122,
+    0.9807852804032304, -0.19509032201612825, 0.9757021300385286, -0.2191012401568698, 0.970031253194544, -0.24298017990326387, 0.9637760657954398, -0.26671275747489837,
+    0.9569403357322088, -0.29028467725446233, 0.9495281805930367, -0.3136817403988915, 0.9415440651830208, -0.33688985339222005, 0.932992798834739, -0.3598950365349881,
+    0.9238795325112867, -0.3826834323650898, 0.9142097557035307, -0.40524131400498986, 0.9039892931234433, -0.4275550934302821, 0.8932243011955153, -0.44961132965460654,
+    0.881921264348355, -0.47139673682599764, 0.8700869911087115, -0.49289819222978404, 0.8577286100002721, -0.5141027441932217, 0.8448535652497071, -0.5349976198870972,
+    0.8314696123025452, -0.5555702330196022, 0.8175848131515837, -0.5758081914178453, 0.8032075314806449, -0.5956993044924334, 0.7883464276266063, -0.6152315905806268,
+    0.773010453362737, -0.6343932841636455, 0.7572088465064846, -0.6531728429537768, 0.7409511253549591, -0.6715589548470183, 0.724247082951467, -0.6895405447370668,
+    0.7071067811865476, -0.7071067811865475, 0.6895405447370669, -0.7242470829514669, 0.6715589548470183, -0.7409511253549591, 0.6531728429537768, -0.7572088465064845,
+    0.6343932841636455, -0.773010453362737, 0.6152315905806268, -0.7883464276266062, 0.5956993044924335, -0.8032075314806448, 0.5758081914178453, -0.8175848131515837,
+    0.5555702330196023, -0.8314696123025452, 0.5349976198870973, -0.844853565249707, 0.5141027441932217, -0.8577286100002721, 0.4928981922297841, -0.8700869911087113,
+    0.4713967368259978, -0.8819212643483549, 0.4496113296546066, -0.8932243011955153, 0.4275550934302822, -0.9039892931234433, 0.40524131400498986, -0.9142097557035307,
+    0.38268343236508984, -0.9238795325112867, 0.3598950365349883, -0.9329927988347388, 0.33688985339222005, -0.9415440651830208, 0.3136817403988916, -0.9495281805930367,
+    0.29028467725446233, -0.9569403357322089, 0.2667127574748984, -0.9637760657954398, 0.24298017990326398, -0.970031253194544, 0.21910124015686977, -0.9757021300385286,
+    0.19509032201612833, -0.9807852804032304, 0.17096188876030136, -0.9852776423889412, 0.14673047445536175, -0.989176509964781, 0.12241067519921628, -0.99247953459871,
+    0.09801714032956077, -0.9951847266721968, 0.07356456359966745, -0.9972904566786902, 0.049067674327418126, -0.9987954562051724, 0.024541228522912264, -0.9996988186962042,
+    6.123233995736766e-17, -1.0, -0.024541228522912142, -0.9996988186962042, -0.04906767432741801, -0.9987954562051724, -0.07356456359966733, -0.9972904566786902,
+    -0.09801714032956065, -0.9951847266721969, -0.12241067519921615, -0.99247953459871, -0.14673047445536164, -0.989176509964781, -0.17096188876030124, -0.9852776423889412,
+    -0.1950903220161282, -0.9807852804032304, -0.21910124015686966, -0.9757021300385286, -0.24298017990326387, -0.970031253194544, -0.2667127574748983, -0.9637760657954398,
+    -0.29028467725446216, -0.9569403357322089, -0.3136817403988914, -0.9495281805930367, -0.33688985339221994, -0.9415440651830208, -0.35989503653498817, -0.9329927988347388,
+    -0.3826834323650897, -0.9238795325112867, -0.40524131400498975, -0.9142097557035307, -0.42755509343028186, -0.9039892931234434, -0.4496113296546067, -0.8932243011955152,
+    -0.4713967368259977, -0.881921264348355, -0.492898192229784, -0.8700869911087115, -0.5141027441932217, -0.8577286100002721, -0.534997619887097, -0.8448535652497072,
+    -0.555570233019602, -0.8314696123025455, -0.5758081914178453, -0.8175848131515837, -0.5956993044924334, -0.8032075314806449, -0.6152315905806267, -0.7883464276266063,
+    -0.6343932841636454, -0.7730104533627371, -0.6531728429537765, -0.7572088465064847, -0.6715589548470184, -0.740951125354959, -0.6895405447370669, -0.7242470829514669,
+    -0.7071067811865475, -0.7071067811865476, -0.7242470829514668, -0.689540544737067, -0.7409511253549589, -0.6715589548470186, -0.7572088465064846, -0.6531728429537766,
+    -0.773010453362737, -0.6343932841636455, -0.7883464276266062, -0.6152315905806269, -0.8032075314806448, -0.5956993044924335, -0.8175848131515836, -0.5758081914178454,
+    -0.8314696123025453, -0.5555702330196022, -0.8448535652497071, -0.5349976198870972, -0.857728610000272, -0.5141027441932218, -0.8700869911087113, -0.49289819222978415,
+    -0.8819212643483549, -0.47139673682599786, -0.8932243011955152, -0.4496113296546069, -0.9039892931234433, -0.42755509343028203, -0.9142097557035307, -0.4052413140049899,
+    -0.9238795325112867, -0.3826834323650899, -0.9329927988347388, -0.35989503653498833, -0.9415440651830207, -0.33688985339222033, -0.9495281805930367, -0.3136817403988914,
+    -0.9569403357322088, -0.2902846772544624, -0.9637760657954398, -0.2667127574748985, -0.970031253194544, -0.24298017990326407, -0.9757021300385285, -0.21910124015687005,
+    -0.9807852804032304, -0.1950903220161286, -0.9852776423889412, -0.17096188876030122, -0.989176509964781, -0.1467304744553618, -0.99247953459871, -0.12241067519921635,
+    -0.9951847266721968, -0.09801714032956083, -0.9972904566786902, -0.07356456359966773, -0.9987954562051724, -0.049067674327417966, -0.9996988186962042, -0.024541228522912326] }
+
+// The two scales.  1/64 and 1/256 are powers of two and so exact in
+// binary floating point, which is what makes the round trip in
+// `c64_inverse` the identity rather than a rounding away from it.
+const FFTFIX_C64_SCALE = 0.015625
+
+const FFTFIX_C256_SCALE = 0.00390625
+
+// The bit reversal an `nbits`-wide index needs: the decimation-in-time
+// transform reads its input in this order, so this is the first thing
+// every kernel below does.
+//
+// A counted `for` and not a `while`, because a `while` is not a shape
+// the embedded tier admits (SPEC 12.4) and the count here is the
+// argument.
+fn bitrev(x: Int, nbits: Int) -> Int
+    var v = x
+    var r = 0
+    for _ in 0..nbits
+        r = (r << 1) | (v & 1)
+        v = v >> 1
+    r
+
 // ── 64 points ───────────────────────────────────────────────────────
 
 // A zeroed 64-point buffer.
@@ -103,7 +226,24 @@ struct FftC256
 // takes no argument — so a firmware can declare a static of this type
 // without having a sample yet.
 pub fn c64_zero() -> FftC64 []
-    todo("fft-nv.fftfix.c64_zero")
+    FftC64 { re: [
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+im: [
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
 
 // The sample at index `i`, real part.
 //
@@ -113,11 +253,15 @@ pub fn c64_zero() -> FftC64 []
 // a window one ADC reading at a time wants a bounds-checked setter
 // beside it.  Out of range answers 0.
 pub fn c64_re_at(b: FftC64, i: Int) -> Float []
-    todo("fft-nv.fftfix.c64_re_at")
+    if i < 0 or i >= FFTFIX_C64_POINTS
+        return 0.0
+    b.re[i]
 
 // The sample at index `i`, imaginary part.  Out of range answers 0.
 pub fn c64_im_at(b: FftC64, i: Int) -> Float []
-    todo("fft-nv.fftfix.c64_im_at")
+    if i < 0 or i >= FFTFIX_C64_POINTS
+        return 0.0
+    b.im[i]
 
 // The buffer with sample `i` set to a real value and its imaginary part
 // zeroed.
@@ -127,11 +271,17 @@ pub fn c64_im_at(b: FftC64, i: Int) -> Float []
 // because a device that traps in an interrupt handler is a device that
 // reboots.
 pub fn c64_with_real(b: FftC64, i: Int, value: Float) -> FftC64 []
-    todo("fft-nv.fftfix.c64_with_real")
+    var out = b
+    if i >= 0 and i < FFTFIX_C64_POINTS
+        out.set_pair(i, value, 0.0)
+    out
 
 // The buffer with sample `i` set to a complex value.
 pub fn c64_with(b: FftC64, i: Int, re: Float, im: Float) -> FftC64 []
-    todo("fft-nv.fftfix.c64_with")
+    var out = b
+    if i >= 0 and i < FFTFIX_C64_POINTS
+        out.set_pair(i, re, im)
+    out
 
 // The forward 64-point radix-2 transform.
 //
@@ -154,12 +304,23 @@ pub fn c64_with(b: FftC64, i: Int, re: Float, im: Float) -> FftC64 []
 // named; the README says so under "What the device module does
 // differently".
 pub fn c64_forward(b: FftC64) -> FftC64 []
-    todo("fft-nv.fftfix.c64_forward")
+    c64_run(b)
 
 // The inverse 64-point transform, scaled by 1/64 so that the round
 // trip is the identity.  Total, for the same reason.
 pub fn c64_inverse(b: FftC64) -> FftC64 []
-    todo("fft-nv.fftfix.c64_inverse")
+    // The inverse as `conj(F(conj(x))) / 64`, which is an identity and
+    // not an approximation: conjugating the input negates every sine
+    // the forward transform is about to multiply by, so the kernel runs
+    // unchanged and the answer is conjugated back.  It costs two passes
+    // of negations and saves a branch inside the only loop on this
+    // path, which is the branch the doc block above says is not there.
+    let forward = c64_run(c64_conjugate(b))
+    var out = c64_zero()
+    for i in 0..FFTFIX_C64_POINTS
+        out.set_pair(i, forward.re[i] * FFTFIX_C64_SCALE,
+                     (0.0 - forward.im[i]) * FFTFIX_C64_SCALE)
+    out
 
 // The squared magnitude of bin `i`: `re² + im²`.
 //
@@ -167,7 +328,9 @@ pub fn c64_inverse(b: FftC64) -> FftC64 []
 // the same either way and a square root is a library call a device pays
 // for.  Out of range answers 0.
 pub fn c64_power_at(b: FftC64, i: Int) -> Float []
-    todo("fft-nv.fftfix.c64_power_at")
+    if i < 0 or i >= FFTFIX_C64_POINTS
+        return 0.0
+    b.re[i] * b.re[i] + b.im[i] * b.im[i]
 
 // The index of the largest-magnitude bin in the first half of the
 // spectrum.
@@ -181,46 +344,234 @@ pub fn c64_power_at(b: FftC64, i: Int) -> Float []
 // component is gravity and it is larger than everything a fault
 // detector is looking for.
 pub fn c64_peak_bin(b: FftC64) -> Int []
-    todo("fft-nv.fftfix.c64_peak_bin")
+    // One past DC, up to but not including the Nyquist bin at 32: the
+    // first half of the spectrum with the DC term dropped.  The search
+    // starts at bin 1 rather than at bin 0 with a skip, because bin 0
+    // is the one that must not win and the simplest way to say that is
+    // to never look at it.
+    var best = 1
+    var best_power = c64_power_at(b, 1)
+    for i in 2..FFTFIX_C64_POINTS / 2
+        let p = c64_power_at(b, i)
+        // Strictly greater, so a tie answers the lower frequency.
+        if p > best_power
+            best_power = p
+            best = i
+    best
+
+// ── 64 points: the kernel ───────────────────────────────────────────
+
+// The buffer with every imaginary part negated.  What turns the
+// forward kernel into an inverse one.
+fn c64_conjugate(b: FftC64) -> FftC64
+    var out = c64_zero()
+    for i in 0..FFTFIX_C64_POINTS
+        out.set_pair(i, b.re[i], 0.0 - b.im[i])
+    out
+
+// The unscaled 64-point transform: a bit-reversal permutation and six
+// stages of butterflies over the table `tw64` answers.
+//
+// Stage `s` pairs two elements `half` apart inside a block of `span`,
+// and the twiddle it multiplies by is `W_64^j` with `j` stepping by
+// `64/span` across the stage — which is the whole of the radix-2
+// decimation-in-time recurrence, and the reason one table of 32 roots
+// serves all six stages.
+fn c64_run(b: FftC64) -> FftC64
+    let tw = tw64()
+    var out = c64_zero()
+    for i in 0..FFTFIX_C64_POINTS
+        let j = bitrev(i, 6)
+        out.set_pair(j, b.re[i], b.im[i])
+    var span = 2
+    for _ in 0..6
+        let half = span / 2
+        let step = FFTFIX_C64_POINTS / span
+        for blk in 0..FFTFIX_C64_POINTS / span
+            for j in 0..half
+                let lo = blk * span + j
+                let hi = lo + half
+                // The table is stored as `cos - i*sin`, which is the
+                // FORWARD root; the kernel is the forward transform, so
+                // this is a read and not a negation.
+                let wr = tw.t[2 * (j * step)]
+                let wi = tw.t[2 * (j * step) + 1]
+                let ar = out.re[lo]
+                let ai = out.im[lo]
+                let br = out.re[hi]
+                let bi = out.im[hi]
+                let tr = br * wr - bi * wi
+                let ti = br * wi + bi * wr
+                out.set_pair(lo, ar + tr, ai + ti)
+                out.set_pair(hi, ar - tr, ai - ti)
+        span = span * 2
+    out
 
 // ── 256 points ──────────────────────────────────────────────────────
 
 // A zeroed 256-point buffer.
 pub fn c256_zero() -> FftC256 []
-    todo("fft-nv.fftfix.c256_zero")
+    FftC256 { re: [
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+im: [
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
 
 // The sample at index `i`, real part.  Out of range answers 0.
 pub fn c256_re_at(b: FftC256, i: Int) -> Float []
-    todo("fft-nv.fftfix.c256_re_at")
+    if i < 0 or i >= FFTFIX_C256_POINTS
+        return 0.0
+    b.re[i]
 
 // The sample at index `i`, imaginary part.  Out of range answers 0.
 pub fn c256_im_at(b: FftC256, i: Int) -> Float []
-    todo("fft-nv.fftfix.c256_im_at")
+    if i < 0 or i >= FFTFIX_C256_POINTS
+        return 0.0
+    b.im[i]
 
 // The buffer with sample `i` set to a real value and its imaginary part
 // zeroed.  An index out of range answers the buffer unchanged.
 pub fn c256_with_real(b: FftC256, i: Int, value: Float) -> FftC256 []
-    todo("fft-nv.fftfix.c256_with_real")
+    var out = b
+    if i >= 0 and i < FFTFIX_C256_POINTS
+        out.set_pair(i, value, 0.0)
+    out
 
 // The buffer with sample `i` set to a complex value.
 pub fn c256_with(b: FftC256, i: Int, re: Float, im: Float) -> FftC256 []
-    todo("fft-nv.fftfix.c256_with")
+    var out = b
+    if i >= 0 and i < FFTFIX_C256_POINTS
+        out.set_pair(i, re, im)
+    out
 
 // The forward 256-point radix-2 transform: eight stages of butterflies
 // over a 128-entry twiddle table.  Total, and unscaled for the reason
 // `c64_forward` gives.
 pub fn c256_forward(b: FftC256) -> FftC256 []
-    todo("fft-nv.fftfix.c256_forward")
+    c256_run(b)
 
 // The inverse 256-point transform, scaled by 1/256.  Total.
 pub fn c256_inverse(b: FftC256) -> FftC256 []
-    todo("fft-nv.fftfix.c256_inverse")
+    let forward = c256_run(c256_conjugate(b))
+    var out = c256_zero()
+    for i in 0..FFTFIX_C256_POINTS
+        out.set_pair(i, forward.re[i] * FFTFIX_C256_SCALE,
+                     (0.0 - forward.im[i]) * FFTFIX_C256_SCALE)
+    out
 
 // The squared magnitude of bin `i`.  Out of range answers 0.
 pub fn c256_power_at(b: FftC256, i: Int) -> Float []
-    todo("fft-nv.fftfix.c256_power_at")
+    if i < 0 or i >= FFTFIX_C256_POINTS
+        return 0.0
+    b.re[i] * b.re[i] + b.im[i] * b.im[i]
 
 // The index of the largest-magnitude bin in the first half, excluding
 // bin 0.  The same rule and the same reason as the 64-point form.
 pub fn c256_peak_bin(b: FftC256) -> Int []
-    todo("fft-nv.fftfix.c256_peak_bin")
+    var best = 1
+    var best_power = c256_power_at(b, 1)
+    for i in 2..FFTFIX_C256_POINTS / 2
+        let p = c256_power_at(b, i)
+        if p > best_power
+            best_power = p
+            best = i
+    best
+
+// ── 256 points: the kernel ──────────────────────────────────────────
+
+// The same two functions at four times the width, for the reason the
+// module comment gives: an inline array's length is part of its type,
+// so a width is a copy and not a parameter.
+fn c256_conjugate(b: FftC256) -> FftC256
+    var out = c256_zero()
+    for i in 0..FFTFIX_C256_POINTS
+        out.set_pair(i, b.re[i], 0.0 - b.im[i])
+    out
+
+fn c256_run(b: FftC256) -> FftC256
+    let tw = tw256()
+    var out = c256_zero()
+    for i in 0..FFTFIX_C256_POINTS
+        let j = bitrev(i, 8)
+        out.set_pair(j, b.re[i], b.im[i])
+    var span = 2
+    for _ in 0..8
+        let half = span / 2
+        let step = FFTFIX_C256_POINTS / span
+        for blk in 0..FFTFIX_C256_POINTS / span
+            for j in 0..half
+                let lo = blk * span + j
+                let hi = lo + half
+                let wr = tw.t[2 * (j * step)]
+                let wi = tw.t[2 * (j * step) + 1]
+                let ar = out.re[lo]
+                let ai = out.im[lo]
+                let br = out.re[hi]
+                let bi = out.im[hi]
+                let tr = br * wr - bi * wi
+                let ti = br * wi + bi * wr
+                out.set_pair(lo, ar + tr, ai + ti)
+                out.set_pair(hi, ar - tr, ai - ti)
+        span = span * 2
+    out

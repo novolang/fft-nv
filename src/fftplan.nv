@@ -1,8 +1,5 @@
 // fftplan — the plan, which is this package's load-bearing interface.
 //
-// Every body is a `todo()`.  The signatures are the design, and the
-// compiler checks them as claims; see the README for the stamp.
-//
 // WHAT A PLAN IS AND WHY IT IS A VALUE.  An FFT of length n needs the
 // n complex roots of unity and, for the power-of-two case, the
 // bit-reversal permutation that puts the input in the order the
@@ -37,6 +34,8 @@
 // forward, multiply, inverse — wants no scaling at all on the way out
 // and then one division by n.  Putting it in the plan would have made
 // that caller build two.
+
+use fftfault
 
 // FftNorm is where the factor of n goes.
 //
@@ -116,6 +115,349 @@ pub struct FftPlan
     // every other algorithm.  `perm[i]` is where input `i` goes.
     perm: [Int]
 
+// ── private helpers ──────────────────────────────────────────────────
+//
+// THE KERNELS LIVE HERE, and every other module in the package calls
+// them with the module name in front.  A transform is one piece of
+// arithmetic, and `fftcx` (the complex transform), `fftreal` (the
+// half-spectrum one) and `fft2d` (rows then columns) are three faces
+// of it; a second copy of the butterflies in each of them would be
+// three places for the same bug.  `fftfix` is the exception and
+// deliberately so — it is compiled alone for a target with no
+// allocator, so it carries its own copy of the arithmetic over inline
+// arrays.
+//
+// THE FIRST `2*points` FLOATS OF EVERY PLAN'S `twiddles` ARE ITS ROOTS
+// OF UNITY IN NATURAL ORDER: entry `i` is `W_n^i = e^(-2*pi*i/n)`,
+// interleaved `[re, im, …]`.  That one invariant is what lets a stored
+// table serve the levels below it — an entry belonging to a shorter
+// level is read at the stride that maps it onto `W_n` — and what lets
+// `half_plan` make a half-length plan out of a plan of any algorithm
+// by reading every other entry.  A Bluestein plan carries further
+// tables after the roots; a radix-2 or mixed-radix plan's list is the
+// roots and nothing else.
+
+// The largest DFT the mixed-radix combine is willing to run naively,
+// and so the line between the mixed-radix and the Bluestein path.
+//
+// A composite length whose factorisation contains a prime bigger than
+// this one carries a DFT that long inside it, which is `r²` work in
+// the combine loop; above the line Bluestein's convolution is cheaper.
+// Below it the documented `1002 = 2·3·167` stays mixed-radix, and a
+// prime length goes to Bluestein whatever its size.
+const FFT_NAIVE_DFT_LIMIT = 256
+
+// A flat list of `n` zeroes.
+@tier(app)
+fn zeros(n: Int) -> [Float]
+    list.map(0..n, i => 0.0)
+
+// The number of bits in `n`, which is a power of two.
+@tier(app)
+fn ilog2(n: Int) -> Int
+    var v = n
+    var count = 0
+    while v > 1
+        v = v >> 1
+        count = count + 1
+    count
+
+// The `nbits`-wide bit reversal of `x`: what turns the natural order
+// into the order the radix-2 butterflies read.
+@tier(app)
+fn bitrev(x: Int, nbits: Int) -> Int
+    var v = x
+    var r = 0
+    for _ in 0..nbits
+        r = (r << 1) | (v & 1)
+        v = v >> 1
+    r
+
+// The smallest prime factor of `n`, which is `n` itself when it is
+// prime.
+@tier(app)
+fn smallest_factor(n: Int) -> Int
+    var f = 2
+    while f * f <= n
+        if n % f == 0
+            return f
+        f = f + 1
+    n
+
+// The `n` roots of unity, interleaved, in natural order: entry `i` is
+// `e^(-2*pi*i/n)`.  The inverse direction reads the same table with the
+// sign of the imaginary part flipped, which is the whole of what
+// "conjugated rather than recomputed" means.
+@tier(app)
+fn twiddle_table(n: Int) -> [Float]
+    var out = zeros(2 * n)
+    let step = 2.0 * math.pi() / n as Float
+    for i in 0..n
+        out[2 * i] = math.cos(step * i as Float)
+        out[2 * i + 1] = 0.0 - math.sin(step * i as Float)
+    out
+
+// The bit-reversal permutation of a power-of-two length, as a list:
+// `perm[i]` is where input `i` goes.
+@tier(app)
+fn bit_permutation(n: Int) -> [Int]
+    let nbits = ilog2(n)
+    var out = list.map(0..n, i => 0)
+    for i in 0..n
+        out[i] = bitrev(i, nbits)
+    out
+
+// The radix-2 kernel: decimation in time over a bit-reversed copy of
+// `buf`, `log2(n)` stages of butterflies.  `buf` is `2*n` floats
+// interleaved and the answer is in natural order.
+//
+// `tw` is a table whose entry `i` is `W_n^i`, starting at `off`.  The
+// table holds the FORWARD root — `cos - i*sin`, the invariant every
+// plan's `twiddles` field carries — so a forward transform reads it as
+// it stands and the inverse negates the sine, which is the only
+// difference between the two.  `fftfix` stores its table the same way
+// and reads it the same way; the two are the same arithmetic written
+// twice, once over a list and once over an inline array.
+@tier(app)
+fn radix2_run(buf: [Float], n: Int, tw: [Float], off: Int, forward: Bool) -> [Float]
+    let nbits = ilog2(n)
+    var out = zeros(2 * n)
+    for i in 0..n
+        let j = bitrev(i, nbits)
+        out[2 * j] = buf[2 * i]
+        out[2 * j + 1] = buf[2 * i + 1]
+    var span = 2
+    for _ in 0..nbits
+        let half = span / 2
+        let step = n / span
+        for blk in 0..n / span
+            for j in 0..half
+                let idx = blk * span + j
+                let wr = tw[off + 2 * (j * step)]
+                var wi = tw[off + 2 * (j * step) + 1]
+                if not forward
+                    wi = 0.0 - wi
+                let ar = out[2 * idx]
+                let ai = out[2 * idx + 1]
+                let br = out[2 * (idx + half)]
+                let bi = out[2 * (idx + half) + 1]
+                let tr = br * wr - bi * wi
+                let ti = br * wi + bi * wr
+                out[2 * idx] = ar + tr
+                out[2 * idx + 1] = ai + ti
+                out[2 * (idx + half)] = ar - tr
+                out[2 * (idx + half) + 1] = ai - ti
+        span = span * 2
+    out
+
+// The Cooley-Tukey kernel for a composite length: the smallest prime
+// factor `r` splits the input into `r` interleaved sub-sequences of
+// `n/r` points, each is transformed by a recursive call, and the
+// combine multiplies sub-sequence `j`'s `k`th bin by `W_n^(j*k)`.
+//
+// `tw` is a table of `W_top^i` starting at `off`, and `stride` is how
+// far apart the current level's own roots of unity sit in it: this
+// level's `W_n^x` is `tw[x * stride]`.  A length that reaches here with
+// a prime factor is not decomposed further — the `n`-point DFT of a
+// prime length is the combine loop with one sub-sequence per point.
+@tier(app)
+fn mixed_run(buf: [Float], n: Int, tw: [Float], off: Int, stride: Int, forward: Bool) -> [Float]
+    if n == 1
+        return [buf[0], buf[1]]
+    let top = n * stride
+    let r = smallest_factor(n)
+    let m = n / r
+    var subs: [[Float]] = []
+    for j in 0..r
+        var s = zeros(2 * m)
+        for t in 0..m
+            s[2 * t] = buf[2 * (j + r * t)]
+            s[2 * t + 1] = buf[2 * (j + r * t) + 1]
+        subs = list.push(subs, mixed_run(s, m, tw, off, top / m, forward))
+    var out = zeros(2 * n)
+    for k in 0..n
+        let k2 = k % m
+        var sre = 0.0
+        var sim = 0.0
+        for j in 0..r
+            let idx = j * k * stride % top
+            let wr = tw[off + 2 * idx]
+            var wi = tw[off + 2 * idx + 1]
+            // The table is the forward root, so the same rule the
+            // radix-2 kernel follows: positive reads it, the inverse
+            // negates.
+            if not forward
+                wi = 0.0 - wi
+            let yre = list.get(subs, j)[2 * k2]
+            let yim = list.get(subs, j)[2 * k2 + 1]
+            sre = sre + yre * wr - yim * wi
+            sim = sim + yre * wi + yim * wr
+        out[2 * k] = sre
+        out[2 * k + 1] = sim
+    out
+
+// A Bluestein plan: the chirp, its transform, and the length the
+// convolution runs at.
+//
+// `twiddles` is one list holding four tables end to end, because the
+// engine reads one list: the length-`points` roots of unity from index
+// 0 — which every plan carries, see the note on the helpers above —
+// then the `inner`-point roots, the precomputed transform of the
+// convolution kernel, and the chirp.  `bluestein_run` reads the last
+// three; `half_plan` and the unpacking in `fftreal` read the first.
+//
+// THE PREMISE.  n*k = (n² + k² - (k-n)²)/2, so a length-n DFT is a
+// convolution of `x[n]·b[n]` with `b⁻¹`, where b is the chirp
+// `e^(-i*pi*n²/N)` — and a convolution of length `2n-1` is a
+// power-of-two transform, which this package already has.  The
+// convolution is with `b`'s CONJUGATE and not with `b` itself: b is
+// even, so the two are not the same table, and the stored chirp below
+// is the conjugate one.
+@tier(app)
+fn bluestein_plan(points: Int) -> FftPlan
+    let m = next_power_of_two(2 * points - 1)
+    let off_tw = 2 * points
+    let off_b = off_tw + 2 * m
+    let off_c = off_b + 2 * m
+    var tw = zeros(off_c + 2 * points)
+    for i in 0..points
+        let step = 2.0 * math.pi() / points as Float
+        tw[2 * i] = math.cos(step * i as Float)
+        tw[2 * i + 1] = 0.0 - math.sin(step * i as Float)
+    let step = 2.0 * math.pi() / m as Float
+    for i in 0..m
+        tw[off_tw + 2 * i] = math.cos(step * i as Float)
+        tw[off_tw + 2 * i + 1] = 0.0 - math.sin(step * i as Float)
+    // The chirp, `e^(+i*pi*j²/N)`, reduced modulo `2N` before the
+    // trigonometry so that a long transform does not ask `cos` for an
+    // angle in the millions of radians.
+    let cstep = math.pi() / points as Float
+    for j in 0..points
+        let sq = j * j % (2 * points)
+        let ang = cstep * sq as Float
+        tw[off_c + 2 * j] = math.cos(ang)
+        tw[off_c + 2 * j + 1] = math.sin(ang)
+    // The convolution kernel: the chirp at every offset the
+    // convolution can reach, which for a cyclic convolution of length
+    // m is `j` and `m - j`.
+    var kern = zeros(2 * m)
+    for j in 0..points
+        let cr = tw[off_c + 2 * j]
+        let ci = tw[off_c + 2 * j + 1]
+        kern[2 * j] = cr
+        kern[2 * j + 1] = ci
+        if j > 0
+            kern[2 * (m - j)] = cr
+            kern[2 * (m - j) + 1] = ci
+    let b = radix2_run(kern, m, tw, off_tw, true)
+    for i in 0..m
+        tw[off_b + 2 * i] = b[2 * i]
+        tw[off_b + 2 * i + 1] = b[2 * i + 1]
+    FftPlan { points: points, algo: FftBluestein(m), twiddles: tw, perm: [] }
+
+// The chirp-z kernel: multiply by the chirp, convolve, multiply by the
+// conjugate chirp.  The convolution is a length-`m` cyclic one run as
+// three power-of-two transforms, and the `1/m` it carries is divided
+// out here rather than left to the caller — it is the algorithm's, not
+// a normalisation convention.
+//
+// The inverse direction is the conjugate trick: the transform with the
+// opposite sign is the conjugate of the forward one applied to the
+// conjugate input, which is one code path rather than two.
+@tier(app)
+fn bluestein_run(p: FftPlan, buf: [Float], forward: Bool) -> [Float]
+    let n = p.points
+    let m = inner_len(p)
+    let off_tw = 2 * n
+    let off_b = off_tw + 2 * m
+    let off_c = off_b + 2 * m
+    var a = zeros(2 * m)
+    for i in 0..n
+        let cr = p.twiddles[off_c + 2 * i]
+        let ci = p.twiddles[off_c + 2 * i + 1]
+        let xr = buf[2 * i]
+        var xi = buf[2 * i + 1]
+        if not forward
+            xi = 0.0 - xi
+        // `a[n] = x[n] * b[n]` with `b[n]` the premise's chirp
+        // `e^(-i*pi*n²/N)`, so the multiplication is by the CONJUGATE
+        // of the stored entry: the table holds `e^(+i*pi*j²/N)`, which
+        // is the convolution kernel below rather than the input
+        // multiplier.
+        a[2 * i] = xr * cr + xi * ci
+        a[2 * i + 1] = xi * cr - xr * ci
+    let fa = radix2_run(a, m, p.twiddles, off_tw, true)
+    var prod = zeros(2 * m)
+    for i in 0..m
+        let ar = fa[2 * i]
+        let ai = fa[2 * i + 1]
+        let br = p.twiddles[off_b + 2 * i]
+        let bi = p.twiddles[off_b + 2 * i + 1]
+        prod[2 * i] = ar * br - ai * bi
+        prod[2 * i + 1] = ar * bi + ai * br
+    let conv = radix2_run(prod, m, p.twiddles, off_tw, false)
+    let inv_m = 1.0 / m as Float
+    var out = zeros(2 * n)
+    for k in 0..n
+        let cr = p.twiddles[off_c + 2 * k]
+        let ci = p.twiddles[off_c + 2 * k + 1]
+        let vr = conv[2 * k] * inv_m
+        let vi = conv[2 * k + 1] * inv_m
+        var im = cr * vi - ci * vr
+        if not forward
+            im = 0.0 - im
+        out[2 * k] = cr * vr + ci * vi
+        out[2 * k + 1] = im
+    out
+
+// The unscaled transform `buf` against the plan's own length: the
+// kernel every transform in this package runs on, and the one
+// `fftreal` runs on a half-length plan derived from one.
+@tier(app)
+fn run(p: FftPlan, buf: [Float], forward: Bool) -> [Float]
+    match p.algo
+        FftRadix2(_)     => radix2_run(buf, p.points, p.twiddles, 0, forward)
+        FftMixedRadix(_) => mixed_run(buf, p.points, p.twiddles, 0, 1, forward)
+        FftBluestein(_)  => bluestein_run(p, buf, forward)
+
+// The plan for half the points of `p`, sharing the roots of unity the
+// caller already paid for.
+//
+// `fftreal`'s algorithm is a complex transform of half the length, so
+// it needs a half-length plan; deriving it from the one in hand is
+// what keeps a real transform from paying a second time for
+// trigonometry over the same angles.  Entry `k` of the half-length
+// table is `W_n^(2k)`, which is every other entry of this one.
+//
+// The algorithm is chosen by the same rule `of_len` uses, because a
+// half-length transform is a transform: a power of two gets the
+// radix-2 path, a prime gets a chirp of its own, and a composite one
+// gets Cooley-Tukey over its factors.
+@tier(app)
+fn half_plan(p: FftPlan) -> FftPlan
+    let m = p.points / 2
+    if is_power_of_two(m)
+        return FftPlan { points: m, algo: FftRadix2(ilog2(m)),
+                         twiddles: stride_table(p.twiddles, 2, m),
+                         perm: bit_permutation(m) }
+    let fac = factors(m)
+    if list.get(fac, 0) == m or list.get(fac, list.len(fac) - 1) > FFT_NAIVE_DFT_LIMIT
+        return bluestein_plan(m)
+    FftPlan { points: m, algo: FftMixedRadix(fac),
+              twiddles: stride_table(p.twiddles, 2, m), perm: [] }
+
+// Every other entry of a twiddle table: `m` roots of unity made from
+// the ones a table twice as long holds.  `W_m^k` is `W_(2m)^(2k)`.
+@tier(app)
+fn stride_table(tw: [Float], step: Int, m: Int) -> [Float]
+    var out = zeros(2 * m)
+    for k in 0..m
+        out[2 * k] = tw[2 * k * step]
+        out[2 * k + 1] = tw[2 * k * step + 1]
+    out
+
+// ── the plan, and the questions it answers ───────────────────────────
+
 // The plan for a transform of `points` complex samples.
 //
 // Factors the length, picks the algorithm, and precomputes the twiddle
@@ -139,12 +481,28 @@ pub struct FftPlan
 //                 FftBluestein(_)     => println("bluestein")
 //         Err(e) => println(e.message())
 // ```
-pub fn of_len(points: Int) -> Result<FftPlan, FftFault> []
-    todo("fft-nv.fftplan.of_len")
+pub @tier(app)
+fn of_len(points: Int) -> Result<FftPlan, FftFault> []
+    if points <= 0
+        return Err(FftZeroLength(points))
+    if is_power_of_two(points)
+        return Ok(FftPlan { points: points, algo: FftRadix2(ilog2(points)),
+                            twiddles: twiddle_table(points),
+                            perm: bit_permutation(points) })
+    let fac = factors(points)
+    // A prime length goes through Bluestein whatever its size, and a
+    // composite one when the largest DFT the factorisation would embed
+    // is bigger than the length this package is willing to run one
+    // naively — see `mixed_run`.
+    if list.get(fac, 0) == points or list.get(fac, list.len(fac) - 1) > FFT_NAIVE_DFT_LIMIT
+        return Ok(bluestein_plan(points))
+    Ok(FftPlan { points: points, algo: FftMixedRadix(fac),
+                 twiddles: twiddle_table(points), perm: [] })
 
 // How many complex points the plan transforms.
-pub fn len(p: FftPlan) -> Int []
-    todo("fft-nv.fftplan.len")
+pub @tier(app)
+fn len(p: FftPlan) -> Int []
+    p.points
 
 // How many floats an interleaved buffer for this plan holds: twice
 // `len`.
@@ -152,12 +510,14 @@ pub fn len(p: FftPlan) -> Int []
 // Named rather than left as a multiplication a caller writes, because
 // the factor of two between points and floats is the single most
 // common mistake an interleaved API invites.
-pub fn float_len(p: FftPlan) -> Int []
-    todo("fft-nv.fftplan.float_len")
+pub @tier(app)
+fn float_len(p: FftPlan) -> Int []
+    2 * p.points
 
 // Which algorithm this length chose.
-pub fn algorithm(p: FftPlan) -> FftAlgo []
-    todo("fft-nv.fftplan.algorithm")
+pub @tier(app)
+fn algorithm(p: FftPlan) -> FftAlgo []
+    p.algo
 
 // The inner convolution length a Bluestein plan uses, and `len` for
 // every other algorithm.
@@ -166,8 +526,12 @@ pub fn algorithm(p: FftPlan) -> FftAlgo []
 // before the transform runs rather than after: a 1021-point transform
 // carries a 2048-point convolution inside it, so it is four times the
 // working set of the 1024-point transform beside it.
-pub fn inner_len(p: FftPlan) -> Int []
-    todo("fft-nv.fftplan.inner_len")
+pub @tier(app)
+fn inner_len(p: FftPlan) -> Int []
+    match p.algo
+        FftRadix2(_)     => p.points
+        FftMixedRadix(_) => p.points
+        FftBluestein(m)  => m
 
 // Whether the length is a power of two, which is the question behind
 // "will this be fast".
@@ -183,15 +547,20 @@ pub fn inner_len(p: FftPlan) -> Int []
 //     println("${fftplan.is_power_of_two(1024)} ${fftplan.is_power_of_two(1000)}")
 //     // true false
 // ```
-pub fn is_power_of_two(points: Int) -> Bool []
-    todo("fft-nv.fftplan.is_power_of_two")
+pub @tier(app)
+fn is_power_of_two(points: Int) -> Bool []
+    points > 0 and (points & (points - 1)) == 0
 
 // The smallest power of two at or above `points`.
 //
 // What a caller pads a window to when they want the radix-2 path, and
 // what Bluestein's inner length is computed from.
-pub fn next_power_of_two(points: Int) -> Int []
-    todo("fft-nv.fftplan.next_power_of_two")
+pub @tier(app)
+fn next_power_of_two(points: Int) -> Int []
+    var n = 1
+    while n < points
+        n = n * 2
+    n
 
 // The prime factorisation a mixed-radix plan would use, smallest factor
 // first.
@@ -200,8 +569,19 @@ pub fn next_power_of_two(points: Int) -> Int []
 // makes a cost readable before anything is built: 1000 factors to
 // 2·2·2·5·5·5 and every step is a small DFT; 1002 factors to 2·3·167
 // and carries a length-167 DFT in the middle.
-pub fn factors(points: Int) -> [Int] []
-    todo("fft-nv.fftplan.factors")
+pub @tier(app)
+fn factors(points: Int) -> [Int] []
+    var out: [Int] = []
+    var n = points
+    var f = 2
+    while f * f <= n
+        while n % f == 0
+            out = list.push(out, f)
+            n = n / f
+        f = f + 1
+    if n > 1
+        out = list.push(out, n)
+    out
 
 // The scale factor a transform applies, for this normalisation, this
 // length and this direction.
@@ -218,5 +598,16 @@ pub fn factors(points: Int) -> [Int] []
 //     println("${fftplan.scale(FftNormBackward, 4, true)}")    // 1
 //     println("${fftplan.scale(FftNormBackward, 4, false)}")   // 0.25
 // ```
-pub fn scale(norm: FftNorm, points: Int, forward: Bool) -> Float []
-    todo("fft-nv.fftplan.scale")
+pub @tier(app)
+fn scale(norm: FftNorm, points: Int, forward: Bool) -> Float []
+    match norm
+        FftNormNone     => 1.0
+        FftNormForward  => if forward
+            1.0 / points as Float
+        else
+            1.0
+        FftNormBackward => if forward
+            1.0
+        else
+            1.0 / points as Float
+        FftNormOrtho    => 1.0 / math.sqrt(points as Float)

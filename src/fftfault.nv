@@ -1,8 +1,5 @@
 // fftfault — every way a transform can refuse to run.
 //
-// Every body is a `todo()`.  The signatures are the design, and the
-// compiler checks them as claims; see the README for the stamp.
-//
 // WHAT A TRANSFORM CAN ACTUALLY REFUSE, WHICH IS LESS THAN IT LOOKS.
 // An FFT over a buffer of the right length cannot fail: it is
 // multiplications and additions over numbers that are already there,
@@ -83,8 +80,31 @@ impl Error for FftFault
     //     println(e.message())
     //     // fft: the plan is for 1024 points and the buffer holds 512
     // ```
+    @tier(app)
     fn message(self) -> Str
-        todo("fft-nv.fftfault.FftFault.message")
+        match self
+            FftZeroLength(len)                               =>
+                "fft: a transform length of ${len} has no definition"
+            FftLengthMismatch(want, got)                     =>
+                "fft: the plan is for ${want} points and the buffer holds ${got}"
+            FftOddInterleave(floats)                         =>
+                "fft: ${floats} floats is half a complex number short of interleaved"
+            FftFixedWidth(want, got)                         =>
+                "fft: this transform is compiled for ${want} points and ${got} arrived"
+            FftNotPowerOfTwo(len)                            =>
+                "fft: ${len} points is not a power of two"
+            FftBadBeta(beta)                                 =>
+                "fft: a Kaiser beta of ${beta} is negative"
+            FftBadWindowLength(len)                          =>
+                "fft: a window of ${len} points has nothing to taper"
+            FftNotMatrix(rank)                               =>
+                "fft: a 2-D transform wants a matrix and got an array of rank ${rank}"
+            FftBadAxis(axis, rank)                           =>
+                "fft: axis ${axis} is outside a matrix of rank ${rank}"
+            FftBadSampleRate(rate)                           =>
+                "fft: a sample rate of ${rate} is not positive"
+            FftShapeMismatch(rows, cols, got_rows, got_cols) =>
+                "fft: the plans are for ${rows} by ${cols} and the matrix is ${got_rows} by ${got_cols}"
 
 // Whether this refusal is a LENGTH or SHAPE disagreement rather than a
 // parameter outside its domain.
@@ -102,5 +122,17 @@ impl Error for FftFault
 //     let b = fftfault.is_shape_fault(FftBadBeta(beta: -1.0))
 //     println("${a} ${b}")   // true false
 // ```
-pub fn is_shape_fault(e: FftFault) -> Bool []
-    todo("fft-nv.fftfault.is_shape_fault")
+pub @tier(app)
+fn is_shape_fault(e: FftFault) -> Bool []
+    match e
+        FftZeroLength(_)             => true
+        FftLengthMismatch(_, _)      => true
+        FftOddInterleave(_)          => true
+        FftFixedWidth(_, _)          => true
+        FftNotPowerOfTwo(_)          => true
+        FftBadBeta(_)                => false
+        FftBadWindowLength(_)        => false
+        FftNotMatrix(_)              => true
+        FftBadAxis(_, _)             => true
+        FftBadSampleRate(_)          => false
+        FftShapeMismatch(_, _, _, _) => true

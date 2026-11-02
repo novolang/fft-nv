@@ -10,12 +10,6 @@ the Rust crate [rustfft](https://docs.rs/rustfft) and
 two-dimensional transforms read matrices from
 [ndarray-nv](https://novo-lang.org/packages/ndarray-nv).
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
-
 ## What the transform answers
 
 A transform of `n` samples answers `n` **bins**. Bin `k` holds a complex
@@ -103,10 +97,8 @@ fn main() [io]
                                 Ok(mags)  => println("${list.len(mags)} bins, and bin_count says ${fftreal.bin_count(8)}")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: fft-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`. The tests are the
+specification the implementation was written against, and they pass.
 
 ## What the package contains
 
@@ -210,24 +202,46 @@ is allocated from start to end.
 novo build --target=nrf52-qemu tests/embedded_probe.nv
 ```
 
-That command builds a Cortex-M4 executable today. The probe is a
+That command builds a Cortex-M4 executable today, and the probe is a
 condition-monitoring node: an accelerometer read at a kilohertz, a
 64-point buffer filled one sample at a time, one forward transform, and
 a look at which bin holds the energy. A failing bearing rings at a
 frequency a threshold can watch for.
 
-The probe builds; it does not run. Every function it calls is a `todo()`
-today, so a device that executed it would panic in the first line of its
-main function. What the build checks is that the compiler accepts every
-one of these functions for a device: no list literal, no string
-concatenation, no unbounded loop.
+The build is a measurement, not a claim: `novo: built
+embedded_probe.elf`, 185,128 B of flash, 4,304 B of `.data + .bss`, and
+`arena, provable 0 B` over a program that transformed two windows on the
+stack. The memory report carries both buffers and both twiddle tables as
+inline storage — `FftC64 1024 B inline · FftC256 4096 B inline · FftTw64
+512 B inline · FftTw256 2048 B inline` — which is the whole of what this
+path spends on trigonometry.
 
-**A device cannot depend on this package as a whole.** The other seven
-modules speak lists, strings and ndarray-nv arrays, and one host-only
-function anywhere in a compilation unit is an undefined symbol at link
-time on a device, whether or not the firmware calls it. The probe is
-built against `fftfix` alone, and `fftfix` names no type from any other
-module here.
+The probe also runs, and under QEMU it says one thing: the sense pattern
+it fills the buffer with has its energy in bin 16, and the console line
+reports whether the transform put it there. The build is the part the
+compiler checks — every one of these functions is accepted for a
+device, with no list literal, no string concatenation and no unbounded
+loop — and the run is the part that catches a twiddle or bit-reversal
+mistake on the target. The bin number is not printed, because formatting
+it would build a string and building one is exactly what this path may
+not do.
+
+**The device half is `fftfix`, and the other seven modules are checked
+out of the image rather than left to link.** They speak lists, strings
+and ndarray-nv arrays, which a target with no allocator cannot have, and
+every one of their functions carries `@tier(app)` — 83 of them — so a
+device build of the whole package checks them at their own tier and
+prunes them instead of refusing the build. None of the errors a
+whole-package build reports is attributable to this package. That build
+is blocked further in, by the dependency: `novo build
+--target=nrf52-qemu tests/embedded_probe.nv` resolves this package's
+`src/` modules and not ndarray-nv, and prints the toolchain's warning
+saying so, while the route that does resolve it — the probe copied to
+`src/` — exits 1 with 146 type errors inside ndarray-nv 0.1.4's
+`ndfloat.nv`.
+The probe itself names `fftfix` and nothing else, and `fftfix` names no
+type from any other module here — which is what makes the claim above
+this package's rather than its dependency's.
 
 `fftfix` differs from the host modules in two ways, and both are on
 purpose.
@@ -281,58 +295,89 @@ and 256 is what a vibration monitor wants.
 ## Tests
 
 ```bash
-novo test tests/fft_tests.nv          # 34 tests: the exact cases, the identities, the windows
+novo test tests                       # both suites: 34 tests + 27 tests
 novo build --target=nrf52-qemu tests/embedded_probe.nv
 ```
 
+**The direction is a claim, and it is scipy's.** The forward transform
+here is `X[k] = sum over n of x[n]*e^(-2*pi*i*n*k/N)`, the convention
+`numpy.fft.fft` and `scipy.fft.fft` use, and the inverse is the same sum
+with the sign flipped. The whole of that claim lives in the twiddle
+table, and every plan carries the same one: `twiddles[i]` is
+`W_n^i = e^(-2*pi*i/n)`, the **forward** root. A table built from the
+conjugate instead would still transform and inverse-transform to the
+identity, still satisfy Parseval, and still agree with itself on every
+length — it would answer `X[N-k]` where the reference answers `X[k]`,
+which is a spectrum mirrored. So the direction is pinned by assertions
+whose answers come from **outside** this package, never by a round trip.
+
 A transform of arbitrary data has no closed form, so a suite that
 recorded `numpy.fft.fft(x)` for a random `x` would be asserting this
-implementation against a transcription. The suite asserts three kinds of
-thing instead.
+implementation against a transcription. The assertions are of four
+kinds, and the comment above each says which it is:
 
-The first is the cases whose answers are exact. A length-2 transform is
-one addition and one subtraction. A constant signal transforms to a
-single bin at zero frequency. A single non-zero sample transforms to a
-flat spectrum. A pure tone at exactly one bin's frequency transforms to
-two bins.
+1. **Exact cases**, where the answer is arithmetic rather than
+   approximation: a length-2 transform, a constant to a single bin at
+   zero frequency, an impulse to a flat spectrum, a cosine at exactly
+   one bin's frequency to two bins, and a square wave to
+   `2 -+ (2 + 2*sqrt(2))i` — the sign of that imaginary part is the
+   direction, spelled as a number.
+2. **Published numbers**, computed outside this package and written as
+   literals: numpy's `fft` and `rfft` for the small buffers whose full
+   spectra are in the file, numpy's `i0` for the Kaiser window (a
+   different Bessel implementation than `fftwin.bessel_i0`), the shift
+   theorem `e^(-2*pi*i*k/N)` for the fixed-width device transform, and
+   the frequency axes that `numpy.fft.fftfreq` and `rfftfreq` print.
+   These are the assertions that catch a transform wrong by a sign, a
+   constant or a conjugate.
+3. **Identities**, which hold for any input and are therefore
+   self-consistency and not proof: forward then inverse is the original,
+   Parseval's theorem relates the energy in the samples to the energy in
+   the bins, the real transform agrees with the complex one over the
+   first half, `fftshift` and `ifftshift` invert each other, and the
+   three algorithms agree at a length all of them accept.
+4. **A second oracle inside the file.** `naive_dft` is a double loop
+   written straight from the formula, with no plan, no table and no
+   bit-reversal, and the tests compare the fast paths against it at
+   lengths where a transcription would be cheap. It shares no code with
+   the implementation, so it is evidence — but it hardcodes the same
+   `e^(-2*pi*i*n*k/N)` the implementation claims, so it is neither
+   independent arithmetic nor able to see the direction, and it is not
+   the first kind.
 
-The second is the identities, which hold for any input: forward then
-inverse is the original, Parseval's theorem relates the energy in the
-samples to the energy in the bins, the real transform agrees with the
-complex one over the first half, `fftshift` and `ifftshift` invert each
-other, and the three algorithms agree at a length all of them accept.
+**A length that is not a power of two is a design decision, and both
+answers are tested.** `of_len` factors the length and picks Cooley-Tukey
+mixed radix when the factors are small, and Bluestein's chirp-z
+convolution when they are not, over the next power of two at least
+`2n - 1`. The suite pins the decision itself (1002 is
+`FftMixedRadix([2, 3, 167])` and 1042 is `FftBluestein(4096)`, with
+`inner_len`), and it runs the arithmetic: cosines and square waves at 6,
+9 and 12 through mixed radix, and a constant, an impulse and a cosine at
+7 and at 1021 — prime, and 1021 through a 2048-point convolution —
+through Bluestein. All three algorithms are also made to transform the
+same buffer to the same numbers.
 
-The third is the window coefficients, which scipy prints and which are
-three fixed sets of cosine terms plus the Bessel family that Kaiser
-approximates.
+**Tolerance.** Comparisons are absolute: `|expected - actual| < 1e-12`
+wherever the inputs are small integers or halves, which is three orders
+of magnitude above the double-precision noise floor at these lengths —
+because an algorithm mistake is wrong by `O(1)` and not by `1e-11`. Two
+places say they are looser: the 1021-point sums, where a thousand
+roundings accumulate to about `1e-13`, and the comparisons against
+`naive_dft`, which is a different summation order and therefore a
+different rounding.
 
-`tests/embedded_probe.nv` is that claim written as a program. The command
-above builds a Cortex-M4 executable today.
+`tests/embedded_probe.nv` is the device claim written as a program. The
+command above builds a Cortex-M4 executable today, and under QEMU it
+runs the pipeline and reports the peak bin on the console.
 
-The tests compile today and fail at run, each on the
-`not implemented: fft-nv.<module>.<fn>` panic that is its body. That is
-the expected state of an interface release. They turn green one at a
-time as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `fftfix.FFTFIX_C64_POINTS`, `.FFTFIX_C256_POINTS` | yes (they are constants) |
-| `fftplan.FftPlan`, `.FftNorm`, `.FftAlgo`, `fftwin.FftWindow` | declared |
-| `fftfix.FftC64`, `.FftC256`, `fftfault.FftFault` | declared |
-| `fftplan.of_len`, `.len`, `.float_len`, `.algorithm`, `.inner_len` | no |
-| `fftplan.is_power_of_two`, `.next_power_of_two`, `.factors`, `.scale` | no |
-| `fftcx.forward`, `.inverse`, `.forward_radix2`, `.inverse_radix2` | no |
-| `fftcx.interleave`, `.real_parts`, `.imag_parts`, `.of_real`, `.mul_spectra`, `.conjugate` | no |
-| `fftreal.bin_count`, `.forward`, `.inverse`, `.rfftfreq`, `.to_full`, `.to_half` | no |
-| `fftspec.magnitude`, `.magnitude_squared`, `.phase`, `.power`, `.to_db` | no |
-| `fftspec.fftshift`, `.ifftshift`, `.fftfreq`, `.peak_bin`, `.peak_frequency` | no |
-| `fftwin.coefficients`, `.apply`, `.coherent_gain`, `.noise_gain`, `.name` | no |
-| `fft2d.of_real`, `.real_part`, `.forward`, `.inverse`, `.forward_axis`, `.inverse_axis` | no |
-| `fft2d.magnitude`, `.fftshift`, `.ifftshift`, `.complex_shape` | no |
-| `fftfix`'s eighteen functions over the two fixed widths | no |
-| `fftfault`'s eleven variants, `.is_shape_fault` and its `Error` implementation | no |
+`tests/fft_edge_tests.nv` is the second suite, and it exists because a
+coverage run said the first one never called `mixed_run` or
+`bluestein_run` at all: every length in it was a power of two. Beyond
+the two algorithms above it holds the guards — every `FftFault` arm and
+the refusal each one answers — the algorithm decisions, the real
+transform's radix-2 half table, the two-dimensional scale and shift, the
+fixed-width device transform, and the round trip through a width no fast
+algorithm covers.
 
 ## Licence
 

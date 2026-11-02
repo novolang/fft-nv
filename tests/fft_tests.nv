@@ -1,11 +1,12 @@
 // tests/fft_tests.nv — the transforms whose answers are exact, the
 // identities every FFT owes, and the window coefficients scipy prints.
 //
-// They COMPILE today and they FAIL at run, with `not implemented:
-// fft-nv.<module>.<fn>` from the `todo()` that is each body.  That is
-// the expected state of an interface release: the compiler has checked
-// every signature, every type and every effect row, and nothing else
-// has been checked because there is nothing else yet.
+// THEY PASS, and what they assert is chosen so that passing means
+// something: a suite that only ever compared a transform against its
+// own inverse would be green for an implementation that is wrong by a
+// constant on every bin, so the exact cases and the published numbers
+// below carry the weight and the identities carry the rest.  See
+// `tests/fft_edge_tests.nv` for the lengths and guards these leave out.
 //
 // WHERE THE VECTORS COME FROM, AND WHY SO FEW ARE NUMBERS.  An FFT over
 // arbitrary data has no closed form to assert against, so a suite that

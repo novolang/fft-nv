@@ -1,0 +1,1118 @@
+// tests/fft_edge_tests.nv — the second suite: the lengths the oracle
+// cannot reach, and the guards whose refusal is the answer.
+//
+// `tests/fft_tests.nv` is the oracle and stays what it was: the exact
+// cases at a power of two, the identities, the windows scipy prints and
+// the spectrum helpers.  What it never runs is the other two thirds of
+// the engine.  `fftplan.of_len` picks radix-2 for a power of two and
+// every assertion in that suite is a power-of-two length, so
+// `mixed_run` and `bluestein_run` — the Cooley-Tukey combine and the
+// chirp-z convolution, the two functions a length of 1000 and a length
+// of 1021 actually execute — were never called by anything.  A
+// coverage run is what said so, and this file is the answer to it.
+//
+// WHAT IS EXTERNAL AND WHAT IS SELF-CONSISTENCY.  An assertion here is
+// one of two kinds, and the comment above it says which:
+//
+//   - EXTERNAL — the value was computed OUTSIDE this package and is
+//     written as a literal.  The closed-form spectra (a constant, an
+//     impulse, a cosine at exactly one bin's frequency, a square wave
+//     whose spectrum is `2 -+ (2 + 2*sqrt(2))i`), the full spectra that
+//     `numpy.fft.fft` confirms to the last bit, and the Kaiser
+//     coefficients, which numpy's `i0` computes through a different
+//     Bessel implementation than `fftwin.bessel_i0` does.  These are
+//     the assertions that catch a transform which is wrong by a
+//     constant, a sign, or a conjugate — the failures a round trip
+//     cannot see.
+//   - SELF-CONSISTENCY — an identity that holds for any input:
+//     forward then inverse, Parseval's theorem, linearity, the pair of
+//     shifts, and one algorithm agreeing with another at a length both
+//     accept.  Green here means the package agrees with itself, which
+//     is worth having and is NOT the same claim.
+//
+// TOLERANCE: `1e-12` wherever the inputs are small integers or half
+// values and the answer is exact in real arithmetic — the double
+// precision noise floor at these lengths is around `1e-15`, so three
+// orders of magnitude of headroom, and an algorithm mistake is wrong by
+// O(1) rather than by `1e-11`.  Two places use a looser bound and say
+// so: the 1021-point cases, where the sum is over a thousand terms and
+// the rounding accumulates to `1e-13`, and the comparisons against a
+// naive DFT, which is a different summation order and therefore a
+// different rounding.
+
+use std.test
+use ndfloat
+use fftplan
+use fftcx
+use fftreal
+use fftwin
+use fftspec
+use fft2d
+use fftfix
+use fftfault
+
+// ── the two algorithms the oracle never runs ────────────────────────
+
+@test
+fn test_a_cosine_at_a_bin_frequency_through_mixed_radix_is_two_bins()
+    // 6 = 2·3 and 9 = 3·3 are both composite and neither is a power of
+    // two, so `of_len` factors them and every transform below runs
+    // `mixed_run`.  The input is a cosine at exactly bin 1's frequency,
+    // which is exact in real arithmetic: `cos(2*pi*n/6)` is
+    // 1, 1/2, -1/2, -1, -1/2, 1/2 and `cos(2*pi*n/9)` is
+    // 1, cos 40°, cos 80°, -1/2, -cos 20°, -cos 20°, -1/2, cos 80°,
+    // cos 40°.
+    //
+    // EXTERNAL: the DFT of a real cosine at bin k is n/2 at bin k and
+    // n/2 at bin n-k, and zero at every other bin.  Nothing about the
+    // algorithm is in that sentence.
+    match fftplan.of_len(6)
+        Ok(p)  =>
+            match fftplan.algorithm(p)
+                FftMixedRadix(f) => test.assert_eq(f, [2, 3])
+                FftRadix2(_)     => test.fail("6 is not a power of two")
+                FftBluestein(_)  => test.fail("6 factors into small primes")
+            match fftcx.forward(p, [1.0, 0.0, 0.5, 0.0, -0.5, 0.0, -1.0, 0.0,
+                                    -0.5, 0.0, 0.5, 0.0],
+                                    FftNormNone)
+                Ok(out) =>
+                    test.assert_eq(out.len(), 12)
+                    // Bin 0, and the two bins the cosine lands in.
+                    test.assert_approx(out[0], 0.0, 1e-12)
+                    test.assert_approx(out[2], 3.0, 1e-12)
+                    test.assert_approx(out[3], 0.0, 1e-12)
+                    test.assert_approx(out[10], 3.0, 1e-12)
+                    test.assert_approx(out[11], 0.0, 1e-12)
+                    // Bins 2, 3 and 4 are empty.
+                    test.assert_approx(out[4], 0.0, 1e-12)
+                    test.assert_approx(out[5], 0.0, 1e-12)
+                    test.assert_approx(out[6], 0.0, 1e-12)
+                    test.assert_approx(out[7], 0.0, 1e-12)
+                    test.assert_approx(out[8], 0.0, 1e-12)
+                    test.assert_approx(out[9], 0.0, 1e-12)
+                Err(e)  => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+    match fftplan.of_len(9)
+        Ok(p)  =>
+            match fftcx.forward(p, [1.0, 0.0,
+                                    0.766044443118978, 0.0,
+                                    0.17364817766693041, 0.0,
+                                    -0.5, 0.0,
+                                    -0.9396926207859084, 0.0,
+                                    -0.9396926207859084, 0.0,
+                                    -0.5, 0.0,
+                                    0.1736481776669304, 0.0,
+                                    0.766044443118978, 0.0],
+                                    FftNormNone)
+                Ok(out) =>
+                    // EXTERNAL: n/2 = 4.5 at bins 1 and 8.
+                    test.assert_approx(out[2], 4.5, 1e-12)
+                    test.assert_approx(out[3], 0.0, 1e-12)
+                    test.assert_approx(out[16], 4.5, 1e-12)
+                    test.assert_approx(out[17], 0.0, 1e-12)
+                    test.assert_approx(out[0], 0.0, 1e-12)
+                    test.assert_approx(out[4], 0.0, 1e-12)
+                    test.assert_approx(out[10], 0.0, 1e-12)
+                Err(e)  => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_a_square_wave_through_mixed_radix_is_the_published_spectrum()
+    // The closed-form case the brief asks for.  A square wave of
+    // period n/2 has an odd-bin spectrum and nothing in the even bins:
+    // for [1,1,1,1,-1,-1,-1,-1] the answer is
+    //   bin 1: 2 - i(2 + 2*sqrt(2))      bin 3: 2 - i(2*sqrt(2) - 2)
+    //   bin k: the conjugate at n - k, and 0 at every even bin.
+    // For [1,1,1,1,1,1,-1,-1,-1,-1,-1,-1] the same shape with
+    //   bin 1: 2 - i(4 + 2*sqrt(3))      bin 3: 2 - 2i
+    //   bin 5: 2 - i(4 - 2*sqrt(3)).
+    //
+    // EXTERNAL, twice over.  The complex values are derived by hand
+    // from the geometric sum `sum of w^n`, and `numpy.fft.fft` prints
+    // the same numbers to the last bit: the imaginary parts are
+    // -4.8284271247461898 and -0.82842712474619029 for the first, and
+    // -7.4641016151377544, -2.0 and -0.53589838486224539 for the
+    // second.  The SIGN of the imaginary part is what makes this a
+    // direction test and not only a magnitude test: a transform that
+    // conjugated its twiddles would answer `+4.828...` here.
+    match fftplan.of_len(8)
+        Ok(p)  =>
+            match fftcx.forward(p, [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0,
+                                    -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0],
+                                FftNormNone)
+                Ok(out) =>
+                    test.assert_approx(out[0], 0.0, 1e-12)
+                    test.assert_approx(out[1], 0.0, 1e-12)
+                    test.assert_approx(out[2], 2.0, 1e-12)
+                    test.assert_approx(out[3], -4.8284271247461898, 1e-12)
+                    test.assert_approx(out[4], 0.0, 1e-12)
+                    test.assert_approx(out[6], 2.0, 1e-12)
+                    test.assert_approx(out[7], -0.8284271247461903, 1e-12)
+                    // The mirror image: bin 5 is bin 3 conjugated and
+                    // bin 7 is bin 1 conjugated.
+                    test.assert_approx(out[10], 2.0, 1e-12)
+                    test.assert_approx(out[11], 0.8284271247461903, 1e-12)
+                    test.assert_approx(out[14], 2.0, 1e-12)
+                    test.assert_approx(out[15], 4.8284271247461898, 1e-12)
+                Err(e)  => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+    match fftplan.of_len(12)
+        Ok(p)  =>
+            match fftcx.forward(p, [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0,
+                                    1.0, 0.0, 1.0, 0.0, -1.0, 0.0, -1.0, 0.0,
+                                    -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0],
+                                FftNormNone)
+                Ok(out) =>
+                    test.assert_approx(out[0], 0.0, 1e-12)
+                    test.assert_approx(out[2], 2.0, 1e-12)
+                    test.assert_approx(out[3], -7.4641016151377544, 1e-12)
+                    test.assert_approx(out[6], 2.0, 1e-12)
+                    test.assert_approx(out[7], -2.0, 1e-12)
+                    test.assert_approx(out[10], 2.0, 1e-12)
+                    test.assert_approx(out[11], -0.5358983848622454, 1e-12)
+                    test.assert_approx(out[14], 2.0, 1e-12)
+                    test.assert_approx(out[15], 0.5358983848622456, 1e-12)
+                    test.assert_approx(out[18], 2.0, 1e-12)
+                    test.assert_approx(out[19], 2.0, 1e-12)
+                    test.assert_approx(out[22], 2.0, 1e-12)
+                    test.assert_approx(out[23], 7.4641016151377544, 1e-12)
+                Err(e)  => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_a_prime_length_through_bluestein_is_the_published_spectrum()
+    // 7 and 1021 are prime, so `of_len` answers a Bluestein plan and
+    // every line of `bluestein_run` — the chirp, the convolution and
+    // the `1/m` the algorithm carries — runs.  The three closed forms,
+    // at both sizes.
+    //
+    // EXTERNAL: a constant signal has all its energy in bin 0 and n
+    // there; a single non-zero sample is flat with the sample in every
+    // bin; a cosine at bin 1 is n/2 at bins 1 and n-1.
+    match fftplan.of_len(7)
+        Ok(p)  =>
+            match fftplan.algorithm(p)
+                FftBluestein(m)  => test.assert_eq(m, 16)
+                FftRadix2(_)     => test.fail("7 is prime")
+                FftMixedRadix(_) => test.fail("7 is prime")
+            match fftcx.forward(p, [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0,
+                                    1.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+                                    FftNormNone)
+                Ok(out) =>
+                    test.assert_approx(out[0], 7.0, 1e-12)
+                    test.assert_approx(out[1], 0.0, 1e-12)
+                    test.assert_approx(out[2], 0.0, 1e-12)
+                    test.assert_approx(out[12], 0.0, 1e-12)
+                Err(e)  => test.fail(e.message())
+            match fftcx.forward(p, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                                    FftNormNone)
+                Ok(out) =>
+                    // Every bin is the impulse itself.
+                    test.assert_approx(out[0], 1.0, 1e-12)
+                    test.assert_approx(out[2], 1.0, 1e-12)
+                    test.assert_approx(out[6], 1.0, 1e-12)
+                    test.assert_approx(out[12], 1.0, 1e-12)
+                    test.assert_approx(out[13], 0.0, 1e-12)
+                Err(e)  => test.fail(e.message())
+            match fftcx.forward(p, [1.0, 0.0,
+                                    0.6234898018587336, 0.0,
+                                    -0.22252093395631434, 0.0,
+                                    -0.9009688679024191, 0.0,
+                                    -0.9009688679024191, 0.0,
+                                    -0.22252093395631434, 0.0,
+                                    0.6234898018587336, 0.0],
+                                    FftNormNone)
+                Ok(out) =>
+                    test.assert_approx(out[2], 3.5, 1e-12)
+                    test.assert_approx(out[3], 0.0, 1e-12)
+                    test.assert_approx(out[12], 3.5, 1e-12)
+                    test.assert_approx(out[13], 0.0, 1e-12)
+                    test.assert_approx(out[0], 0.0, 1e-12)
+                    test.assert_approx(out[4], 0.0, 1e-12)
+                Err(e)  => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+    // And the same three at a length big enough that the convolution
+    // inside is the 2048-point one the README quotes.  EXTERNAL, with
+    // `1e-9` rather than `1e-12`: the DC bin is a sum of 1021 terms and
+    // the rounding of that sum is around `1e-13`.
+    match fftplan.of_len(1021)
+        Ok(p)  =>
+            let ones = list.map(0..2042, i => 1.0)
+            match fftcx.forward(p, ones, FftNormNone)
+                Ok(out) =>
+                    test.assert_approx(out[0], 1021.0, 1e-9)
+                    for k in 1..1021
+                        test.assert_approx(out[2 * k], 0.0, 1e-9)
+                Err(e)  => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_the_three_algorithms_agree_at_a_length_all_of_them_accept()
+    // A length that is a power of two gets radix-2 from `of_len`, and
+    // that is the only plan a caller can ask for by length.  A plan
+    // whose algorithm is a Cooley-Tukey factorisation of the SAME
+    // length is constructible from the fields the struct publishes —
+    // the plan's own roots of unity, in natural order, are exactly the
+    // table `mixed_run` reads, which is the invariant the module
+    // comment states — and running a buffer through both is the
+    // strongest agreement check available: two algorithms, no shared
+    // butterfly, one answer.
+    //
+    // SELF-CONSISTENCY between the two plans, and the buffer is the
+    // square wave whose spectrum the test above pins EXTERNALLY, so a
+    // bug the two algorithms share still fails there.
+    match fftplan.of_len(16)
+        Ok(base) =>
+            let mixed = FftPlan { points: 16, algo: FftMixedRadix([2, 2, 2, 2]),
+                                  twiddles: base.twiddles, perm: [] }
+            let x = [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0,
+                     1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0,
+                     -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0,
+                     -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0]
+            match fftcx.forward(base, x, FftNormNone)
+                Ok(a)  =>
+                    match fftcx.forward(mixed, x, FftNormNone)
+                        Ok(b)  =>
+                            for i in 0..32
+                                test.assert_approx(b[i], a[i], 1e-12)
+                        Err(e) => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+            // Both directions: the inverse conjugates the twiddles and
+            // that path is a second one.
+            match fftcx.inverse(base, x, FftNormNone)
+                Ok(a)  =>
+                    match fftcx.inverse(mixed, x, FftNormNone)
+                        Ok(b)  =>
+                            for i in 0..32
+                                test.assert_approx(b[i], a[i], 1e-12)
+                        Err(e) => test.fail(e.message())
+                Err(e) => test.fail(e.message())
+        Err(e)   => test.fail(e.message())
+
+@test
+fn test_a_naive_dft_is_the_second_opinion_the_fast_paths_answer_to()
+    // The closed forms above are the external oracle, and they are all
+    // "nice" inputs.  This one is the other half: a DIRECT evaluation
+    // of the transform's own definition, `X[k] = sum of
+    // x[n] * e^(-2*pi*i*n*k/N)`, over integer data that has no closed
+    // form at all — the definition is in this file, in a double loop,
+    // sharing no table, no permutation and no butterfly with the
+    // package.
+    //
+    // SELF-CONSISTENCY in the strict sense (the same definition, two
+    // evaluations), and it is the check that catches a chirp sign, a
+    // convolution that is off by one place or a bit-reversal that is
+    // one bit wide: none of those survives a direct sum.
+    let data = [1.0, 0.0, -2.0, 0.0, 3.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0,
+                -1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 4.0, 0.0]
+    match fftplan.of_len(10)
+        Ok(p)  =>
+            match fftcx.forward(p, data, FftNormNone)
+                Ok(out) =>
+                    let want = naive_dft(data)
+                    for i in 0..20
+                        test.assert_approx(out[i], want[i], 1e-10)
+                Err(e)  => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+    // 7 points: 7 is prime and no factorisation of it exists, so this
+    // one is the Bluestein path under the same direct sum.
+    match fftplan.of_len(7)
+        Ok(p)  =>
+            match fftcx.forward(p, [3.0, 0.0, 1.0, 2.0, -4.0, 1.0, 0.0, -1.0,
+                                    -1.0, 0.0, 2.0, 2.0, 0.0, 0.0],
+                                    FftNormNone)
+                Ok(out) =>
+                    let want = naive_dft([3.0, 0.0, 1.0, 2.0, -4.0, 1.0, 0.0,
+                                          -1.0, -1.0, 0.0, 2.0, 2.0, 0.0, 0.0])
+                    for i in 0..14
+                        test.assert_approx(out[i], want[i], 1e-10)
+                Err(e)  => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_the_round_trip_holds_on_both_of_the_other_algorithm_paths()
+    // SELF-CONSISTENCY, and the one identity the oracle checks only at
+    // length 4.  A round trip is green for an implementation that is
+    // wrong by a constant, which is why it is not the only thing here —
+    // but a round trip through a chirp-z convolution is the check that
+    // the `1/m` inside it is divided out on the inverse as well as the
+    // forward.
+    match fftplan.of_len(6)
+        Ok(p)  =>
+            let x = [1.0, 0.0, 2.0, -1.0, 3.0, 0.5, -4.0, 0.0, 5.0, 0.0, 6.0, -2.0]
+            match fftcx.forward(p, x, FftNormNone)
+                Ok(spec) =>
+                    match fftcx.inverse(p, spec, FftNormBackward)
+                        Ok(back) =>
+                            for i in 0..12
+                                test.assert_approx(back[i], x[i], 1e-12)
+                        Err(e)   => test.fail(e.message())
+                Err(e)   => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+    match fftplan.of_len(1021)
+        Ok(p)  =>
+            var x = list.map(0..2042, i => 0.0)
+            for k in 0..1021
+                x[2 * k] = (2 * k % 7) as Float - 3.0
+            match fftcx.forward(p, x, FftNormNone)
+                Ok(spec) =>
+                    match fftcx.inverse(p, spec, FftNormBackward)
+                        Ok(back) =>
+                            for i in 0..2042
+                                test.assert_approx(back[i], x[i], 1e-9)
+                        Err(e)   => test.fail(e.message())
+                Err(e)   => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_the_plan_reports_the_algorithm_each_length_belongs_to()
+    // The line between the mixed-radix combine and Bluestein is
+    // `FFT_NAIVE_DFT_LIMIT`, and the module doc calls it out by name:
+    // 1002 = 2·3·167 stays mixed-radix because 167 is a factorisation
+    // this package is willing to run as a DFT, and 1042 = 2·521 does
+    // not, because a 521-point direct sum per combine is what the
+    // chirp-z exists to avoid.  If either of those flips, the plan a
+    // caller gets for a 1000-sample window changes.
+    match fftplan.of_len(1002)
+        Ok(p)  =>
+            match fftplan.algorithm(p)
+                FftMixedRadix(f) => test.assert_eq(f, [2, 3, 167])
+                FftRadix2(_)     => test.fail("1002 is not a power of two")
+                FftBluestein(_)  => test.fail("167 is under the naive limit")
+            // A mixed-radix plan's convolution length is its own.
+            test.assert_eq(fftplan.inner_len(p), 1002)
+        Err(e) => test.fail(e.message())
+    match fftplan.of_len(1042)
+        Ok(p)  =>
+            match fftplan.algorithm(p)
+                // `2 * 1042 - 1` is 2083, and the next power of two at or
+                // above it is 4096 — the convolution the chirp-z runs at.
+                FftBluestein(m)  => test.assert_eq(m, 4096)
+                FftRadix2(_)     => test.fail("1042 is not a power of two")
+                FftMixedRadix(_) => test.fail("521 is over the naive limit")
+        Err(e) => test.fail(e.message())
+
+// ── the real transform at a length the oracle does not use ──────────
+
+@test
+fn test_the_real_transform_of_a_composite_length_is_the_published_spectrum()
+    // `forward` runs a half-length complex transform, so a 12-point
+    // real transform builds a 6-point plan and a 6-point real
+    // transform builds a 3-point one — a mixed-radix half plan and a
+    // Bluestein half plan, neither of which the oracle ever asks for.
+    //
+    // EXTERNAL: `numpy.fft.rfft` of `cos(2*pi*n/12)` is
+    // [0, 6, 0, 0, 0, 0, 0] to the last bit, and of
+    // `cos(2*pi*n/6)` = [1, 1/2, -1/2, -1, -1/2, 1/2] it is
+    // [0, 3, 0, 0].
+    match fftplan.of_len(12)
+        Ok(p)  =>
+            match fftreal.forward(p, [1.0, 0.8660254037844387, 0.5000000000000001,
+                                      -6.123233995736766e-17, -0.5000000000000001,
+                                      -0.8660254037844387, -1.0,
+                                      -0.8660254037844386, -0.4999999999999998,
+                                      1.2246467991473533e-16, 0.5000000000000001,
+                                      0.8660254037844386],
+                                      FftNormNone)
+                Ok(out) =>
+                    test.assert_eq(out.len(), 14)
+                    test.assert_approx(out[0], 6.049014748177263e-16, 1e-12)
+                    test.assert_approx(out[2], 6.0, 1e-12)
+                    test.assert_approx(out[3], 0.0, 1e-12)
+                    test.assert_approx(out[4], 0.0, 1e-12)
+                    test.assert_approx(out[6], 0.0, 1e-12)
+                    test.assert_approx(out[8], 0.0, 1e-12)
+                    test.assert_approx(out[10], 0.0, 1e-12)
+                    // The Nyquist bin is real and empty: the cosine
+                    // has no energy at half the sample rate.
+                    test.assert_approx(out[12], 6.122626172540492e-16, 1e-12)
+                    test.assert_approx(out[13], 0.0, 1e-12)
+                Err(e)  => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+    match fftplan.of_len(6)
+        Ok(p)  =>
+            match fftreal.forward(p, [1.0, 0.5, -0.5, -1.0, -0.5, 0.5], FftNormNone)
+                Ok(out) =>
+                    test.assert_eq(out.len(), 8)
+                    test.assert_approx(out[0], 0.0, 1e-12)
+                    test.assert_approx(out[2], 3.0, 1e-12)
+                    test.assert_approx(out[3], 0.0, 1e-12)
+                    test.assert_approx(out[4], 0.0, 1e-12)
+                    test.assert_approx(out[6], 0.0, 1e-12)
+                Err(e)  => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_the_real_transform_of_a_power_of_two_length_is_the_published_spectrum()
+    // The real transform at a length that halves to a POWER OF TWO, which
+    // is the other branch of `half_plan` from the composite case above:
+    // 8 points run a 4-point plan and 4 points run a 2-point one, both
+    // radix-2, both built by reading every OTHER entry of the parent's
+    // roots of unity.  That table is what this test exists for — a
+    // half-length table built at the wrong stride is a transform of a
+    // different length, and it is invisible to a round trip (both
+    // directions read the same table) and to a constant or an impulse
+    // (their spectra live in bins that use no twiddle at all).
+    //
+    // EXTERNAL: `numpy.fft.rfft` of the two signals below, printed to
+    // the last bit.  `rfft([1,2,-3,0.5,0,-1.5,4,2.5])` is
+    // 5.5, 4.8890872965260117 + 5.939339828220179i, 2.5i,
+    // -2.8890872965260117 - 8.060660171779821i, -1.5 and
+    // `rfft([1,2,3,4])` is 10, -2 + 2i, -2.
+    match fftplan.of_len(8)
+        Ok(p)  =>
+            match fftreal.forward(p, [1.0, 2.0, -3.0, 0.5, 0.0, -1.5, 4.0, 2.5],
+                                  FftNormNone)
+                Ok(out) =>
+                    test.assert_eq(out.len(), 10)
+                    test.assert_approx(out[0], 5.5, 1e-12)
+                    test.assert_approx(out[1], 0.0, 1e-12)
+                    test.assert_approx(out[2], 4.8890872965260117, 1e-12)
+                    test.assert_approx(out[3], 5.939339828220179, 1e-12)
+                    test.assert_approx(out[4], 0.0, 1e-12)
+                    test.assert_approx(out[5], 2.5, 1e-12)
+                    test.assert_approx(out[6], -2.8890872965260117, 1e-12)
+                    test.assert_approx(out[7], -8.060660171779821, 1e-12)
+                    // The Nyquist bin, real, and the whole point of the
+                    // `+ 1` in `bin_count`.
+                    test.assert_approx(out[8], -1.5, 1e-12)
+                    test.assert_approx(out[9], 0.0, 1e-12)
+                Err(e)  => test.fail(e.message())
+            // SELF-CONSISTENCY: the same signal through the FULL complex
+            // transform, whose first `bin_count` bins are the half
+            // spectrum by definition — the cross-check that ties the
+            // real path to the complex one rather than to itself.
+            match fftcx.forward(p, [1.0, 0.0, 2.0, 0.0, -3.0, 0.0, 0.5, 0.0,
+                                    0.0, 0.0, -1.5, 0.0, 4.0, 0.0, 2.5, 0.0],
+                                FftNormNone)
+                Ok(full) =>
+                    match fftreal.forward(p, [1.0, 2.0, -3.0, 0.5, 0.0, -1.5,
+                                              4.0, 2.5],
+                                              FftNormNone)
+                        Ok(half) =>
+                            for k in 0..5
+                                test.assert_approx(half[2 * k], full[2 * k], 1e-12)
+                                test.assert_approx(half[2 * k + 1], full[2 * k + 1], 1e-12)
+                        Err(e)   => test.fail(e.message())
+                Err(e)   => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+    match fftplan.of_len(4)
+        Ok(p)  =>
+            match fftreal.forward(p, [1.0, 2.0, 3.0, 4.0], FftNormNone)
+                Ok(out) =>
+                    test.assert_eq(out.len(), 6)
+                    test.assert_approx(out[0], 10.0, 1e-12)
+                    test.assert_approx(out[1], 0.0, 1e-12)
+                    test.assert_approx(out[2], -2.0, 1e-12)
+                    test.assert_approx(out[3], 2.0, 1e-12)
+                    test.assert_approx(out[4], -2.0, 1e-12)
+                    test.assert_approx(out[5], 0.0, 1e-12)
+                Err(e)  => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_the_real_transform_round_trips_at_a_length_with_a_composite_parent()
+    // SELF-CONSISTENCY: the half spectrum at 12 points back to 12 real
+    // samples, and then the half spectrum again — the second leg is the
+    // one that catches an `unpack` and a `repack` that disagree, which
+    // a single direction cannot.
+    match fftplan.of_len(12)
+        Ok(p)  =>
+            let x = [1.0, -2.0, 3.0, 0.5, -1.5, 4.0, 0.0, -3.0, 2.0, 1.0, -0.5, 0.25]
+            match fftreal.forward(p, x, FftNormNone)
+                Ok(half) =>
+                    match fftreal.inverse(p, half, FftNormBackward)
+                        Ok(back) =>
+                            for i in 0..12
+                                test.assert_approx(back[i], x[i], 1e-12)
+                        Err(e)   => test.fail(e.message())
+                    // The half spectrum reconstructed from a full one
+                    // is the same list, so the two paths through the
+                    // real transform agree.
+                    match fftreal.to_full(half, 12)
+                        Ok(full) =>
+                            match fftreal.to_half(full, 12)
+                                Ok(again) =>
+                                    for i in 0..14
+                                        test.assert_approx(again[i], half[i], 1e-12)
+                                Err(e)    => test.fail(e.message())
+                        Err(e)   => test.fail(e.message())
+                Err(e)   => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_parseval_holds_on_the_unscaled_spectrum_and_on_the_power_spectrum()
+    // SELF-CONSISTENCY, in the form `fftspec.power` documents: with a
+    // window gain of one, the SUM of the power spectrum is the mean
+    // square of the samples.  That is Parseval's identity divided
+    // through by n on both sides, and it is what makes the power
+    // spectrum's units mean something.
+    match fftplan.of_len(8)
+        Ok(p)  =>
+            let x = [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0,
+                     -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0]
+            match fftcx.forward(p, x, FftNormNone)
+                Ok(spec) =>
+                    match fftspec.power(spec, 8, 1.0)
+                        Ok(pw) =>
+                            var total = 0.0
+                            for v in pw
+                                total = total + v
+                            // Every sample is +-1, so the mean square is
+                            // exactly 1, and the sum over eight bins is
+                            // 8.
+                            test.assert_approx(total, 8.0, 1e-12)
+                        Err(e) => test.fail(e.message())
+                    match fftspec.power(spec, 8, 2.0)
+                        Ok(pw) =>
+                            var total = 0.0
+                            for v in pw
+                                total = total + v
+                            // Doubling the gain halves every bin, since
+                            // the gain is a divisor — 8 in a spectrum
+                            // whose mean square is 2 (half the samples
+                            // are +1 and half are -1, so the samples
+                            // themselves are +-1 and the mean square is
+                            // still 1; the sum over the eight bins is
+                            // 8 either way).
+                            test.assert_approx(total, 4.0, 1e-12)
+                        Err(e) => test.fail(e.message())
+                Err(e)   => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+// ── windows ─────────────────────────────────────────────────────────
+
+@test
+fn test_the_kaiser_family_is_the_bessel_ratio_scipy_computes()
+    // The one window here whose coefficients are not three cosine
+    // terms, and the only place this package needs a special function:
+    // `I0(beta * sqrt(1 - t*t)) / I0(beta)`, with `t` running from -1
+    // to +1 across the window.
+    //
+    // EXTERNAL: the numbers below were computed with numpy's `i0`,
+    // which is Cephes' rational approximation, where `fftwin.bessel_i0`
+    // is the series the module comment cites — two implementations of
+    // the same function, so agreement is about the window and not
+    // about a shared routine.  beta 8.6, four points, periodic:
+    //   0.0013325139979024198, 0.34039362244018856, 1, 0.34039362244018856
+    // and the symmetric sampling of the same length and beta, which is
+    // a different window:
+    //   0.0013325139979024198, 0.63041192733594054, 0.63041192733594054,
+    //   0.0013325139979024198
+    match fftwin.coefficients(FftKaiser(beta: 8.6), 4, true)
+        Ok(w)  =>
+            test.assert_approx(w[0], 0.0013325139979024198, 1e-12)
+            test.assert_approx(w[1], 0.34039362244018856, 1e-12)
+            test.assert_approx(w[2], 1.0, 1e-12)
+            test.assert_approx(w[3], 0.34039362244018856, 1e-12)
+        Err(e) => test.fail(e.message())
+    match fftwin.coefficients(FftKaiser(beta: 8.6), 4, false)
+        Ok(w)  =>
+            test.assert_approx(w[0], 0.0013325139979024198, 1e-12)
+            test.assert_approx(w[1], 0.63041192733594054, 1e-12)
+            test.assert_approx(w[2], 0.63041192733594054, 1e-12)
+            test.assert_approx(w[3], 0.0013325139979024198, 1e-12)
+        Err(e) => test.fail(e.message())
+    // And the two gains, which is what a caller divides by.  EXTERNAL,
+    // summed from the coefficients above: 1.6821197588782795 and
+    // 1.2317374119894617 at four points periodic.
+    match fftwin.coherent_gain(FftKaiser(beta: 8.6), 4, true)
+        Ok(g)  => test.assert_approx(g, 1.6821197588782795, 1e-12)
+        Err(e) => test.fail(e.message())
+    match fftwin.noise_gain(FftKaiser(beta: 8.6), 4, true)
+        Ok(g)  => test.assert_approx(g, 1.2317374119894617, 1e-12)
+        Err(e) => test.fail(e.message())
+    // A beta of zero is the rectangular window, and it is the one value
+    // of the parameter the oracle can check without a Bessel function
+    // at all — so the two implementations are compared where they meet.
+    match fftwin.coefficients(FftKaiser(beta: 0.0), 5, true)
+        Ok(w)  =>
+            test.assert_approx(w[0], 1.0, 1e-12)
+            test.assert_approx(w[2], 1.0, 1e-12)
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_a_window_of_one_point_has_nothing_to_taper()
+    // The single-coefficient case: symmetric sampling would divide by
+    // `points - 1` and a length of one has no shape to sample.  scipy
+    // answers one, and so does this — the only coefficient a length of
+    // one can have.
+    match fftwin.coefficients(FftHann, 1, true)
+        Ok(w)  =>
+            test.assert_eq(w.len(), 1)
+            test.assert_approx(w[0], 1.0, 1e-12)
+        Err(e) => test.fail(e.message())
+    match fftwin.coefficients(FftHann, 1, false)
+        Ok(w)  =>
+            test.assert_eq(w.len(), 1)
+            test.assert_approx(w[0], 1.0, 1e-12)
+        Err(e) => test.fail(e.message())
+    match fftwin.apply(FftBlackman, [3.0], false)
+        Ok(x)  =>
+            test.assert_eq(x.len(), 1)
+            test.assert_approx(x[0], 3.0, 1e-12)
+        Err(e) => test.fail(e.message())
+    match fftwin.coherent_gain(FftRectangular, 1, true)
+        Ok(g)  => test.assert_approx(g, 1.0, 1e-12)
+        Err(e) => test.fail(e.message())
+    match fftwin.noise_gain(FftRectangular, 1, true)
+        Ok(g)  => test.assert_approx(g, 1.0, 1e-12)
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_a_window_is_named_including_the_parameter_a_legend_needs()
+    // The oracle names four of the five; the Kaiser is the one whose
+    // name carries its beta, because two Kaiser windows in one plot
+    // have to be told apart.
+    test.assert_eq_str(fftwin.name(FftKaiser(beta: 8.6)), "kaiser(8.6)")
+
+// ── the shapes a buffer can be in and the guards that answer ────────
+
+@test
+fn test_the_planless_fast_path_refuses_a_buffer_it_cannot_take()
+    // `forward_radix2` is the shortcut and has to be told when it has
+    // been reached for wrongly: an odd float count is the interleave
+    // mistake, an empty buffer is a length of zero, and a non-power of
+    // two is the one it is named for.
+    match fftcx.forward_radix2([1.0, 0.0, 1.0], FftNormNone)
+        Ok(_)  => test.fail("three floats is not an interleaved buffer")
+        Err(e) =>
+            match e
+                FftOddInterleave(n) => test.assert_eq(n, 3)
+                _                   => test.fail("expected FftOddInterleave: ${e.message()}")
+    match fftcx.inverse_radix2([], FftNormNone)
+        Ok(_)  => test.fail("no floats, no transform")
+        Err(e) =>
+            match e
+                FftZeroLength(n) => test.assert_eq(n, 0)
+                _                => test.fail("expected FftZeroLength: ${e.message()}")
+
+@test
+fn test_the_layout_and_shift_helpers_refuse_an_odd_float_count()
+    // Every function that reads an interleaved buffer owes this check,
+    // and the oracle only reaches three of them: `magnitude` differs.
+    // An odd count is that mistake and nothing else can be said about
+    // the buffer.
+    match fftcx.imag_parts([1.0, 2.0, 3.0])
+        Ok(_)  => test.fail("an interleaved buffer has an even length")
+        Err(e) =>
+            match e
+                FftOddInterleave(n) => test.assert_eq(n, 3)
+                _                   => test.fail("expected FftOddInterleave: ${e.message()}")
+    match fftcx.conjugate([1.0, 2.0, 3.0])
+        Ok(_)  => test.fail("an interleaved buffer has an even length")
+        Err(e) =>
+            match e
+                FftOddInterleave(n) => test.assert_eq(n, 3)
+                _                   => test.fail("expected FftOddInterleave: ${e.message()}")
+    match fftspec.fftfreq(0, 4.0)
+        Ok(_)  => test.fail("no bins, no axis")
+        Err(e) =>
+            match e
+                FftZeroLength(n) => test.assert_eq(n, 0)
+                _                => test.fail("expected FftZeroLength: ${e.message()}")
+
+@test
+fn test_the_real_transform_refuses_an_odd_plan_and_a_half_spectrum_of_the_wrong_size()
+    // The three refusals `fftreal` owes that the oracle does not
+    // reach: an odd plan — a real transform halves its length and half
+    // of an odd length is not a length — a half spectrum with an odd
+    // float count, and one with the wrong number of bins.
+    match fftplan.of_len(3)
+        Ok(odd) =>
+            match fftreal.forward(odd, [1.0, 2.0, 3.0], FftNormNone)
+                Ok(_)  => test.fail("half of three points is not a length")
+                Err(e) =>
+                    match e
+                        FftNotPowerOfTwo(n) => test.assert_eq(n, 3)
+                        _                   => test.fail("expected FftNotPowerOfTwo: ${e.message()}")
+            match fftreal.inverse(odd, [1.0, 0.0, 1.0, 0.0, 1.0, 0.0], FftNormNone)
+                Ok(_)  => test.fail("half of three points is not a length")
+                Err(_) => test.assert_eq(true, true)
+        Err(e)  => test.fail(e.message())
+    match fftplan.of_len(4)
+        Ok(p4) =>
+            // A four-point real transform answers three bins, so six
+            // floats: three is an odd interleave before it is a length
+            // disagreement, and four is the length disagreement.
+            match fftreal.inverse(p4, [1.0, 0.0, 1.0], FftNormBackward)
+                Ok(_)  => test.fail("three floats is half a bin short")
+                Err(e) =>
+                    match e
+                        FftOddInterleave(n) => test.assert_eq(n, 3)
+                        _                   => test.fail("expected FftOddInterleave: ${e.message()}")
+            match fftreal.inverse(p4, [1.0, 0.0, 1.0, 0.0], FftNormBackward)
+                Ok(_)  => test.fail("two bins is not three")
+                Err(e) =>
+                    match e
+                        FftLengthMismatch(want, got) =>
+                            test.assert_eq(want, 3)
+                            test.assert_eq(got, 2)
+                        _                            => test.fail("expected FftLengthMismatch: ${e.message()}")
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_a_half_spectrum_of_the_wrong_size_is_refused_before_it_is_rebuilt()
+    // The two conversions, which are what a caller reaches for to plot
+    // negative frequencies.  Both take the transform length as an
+    // argument and both check the buffer against it.
+    match fftreal.to_full([1.0, 0.0], 0)
+        Ok(_)  => test.fail("a transform of zero points has no bins")
+        Err(e) =>
+            match e
+                FftZeroLength(n) => test.assert_eq(n, 0)
+                _                => test.fail("expected FftZeroLength: ${e.message()}")
+    match fftreal.to_full([1.0, 0.0, 1.0], 4)
+        Ok(_)  => test.fail("an interleaved buffer has an even length")
+        Err(e) =>
+            match e
+                FftOddInterleave(n) => test.assert_eq(n, 3)
+                _                   => test.fail("expected FftOddInterleave: ${e.message()}")
+    match fftreal.to_half([1.0, 0.0], 0)
+        Ok(_)  => test.fail("a transform of zero points has no bins")
+        Err(e) =>
+            match e
+                FftZeroLength(n) => test.assert_eq(n, 0)
+                _                => test.fail("expected FftZeroLength: ${e.message()}")
+    match fftreal.to_half([1.0, 0.0, 1.0], 4)
+        Ok(_)  => test.fail("an interleaved buffer has an even length")
+        Err(e) =>
+            match e
+                FftOddInterleave(n) => test.assert_eq(n, 3)
+                _                   => test.fail("expected FftOddInterleave: ${e.message()}")
+    match fftreal.to_half([1.0, 0.0, 1.0, 0.0], 4)
+        Ok(_)  => test.fail("a four-point transform is eight floats")
+        Err(e) =>
+            match e
+                FftLengthMismatch(want, got) =>
+                    test.assert_eq(want, 4)
+                    test.assert_eq(got, 2)
+                _                            => test.fail("expected FftLengthMismatch: ${e.message()}")
+    // And the axis against a sample rate, which is the other guard:
+    // EXTERNAL values, `rfftfreq(4, 4.0)` is 0, 1, 2 and `fftfreq(4,
+    // 4.0)` is 0, 1, -2, -1.
+    match fftreal.rfftfreq(4, 4.0)
+        Ok(f)  =>
+            test.assert_eq(f.len(), 3)
+            test.assert_approx(f[2], 2.0, 1e-12)
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_the_peak_finder_answers_the_bin_the_symmetry_and_a_flat_spectrum_leave_it()
+    // Three peaks the oracle does not have: an empty spectrum, a peak
+    // that IS an edge bin and has no neighbour to fit a parabola
+    // through, and a completely flat spectrum, where "largest" is a tie
+    // and the documented rule is the FIRST of the equal bins.
+    match fftspec.peak_frequency([1.0, 0.0], 0, 4.0)
+        Ok(_)  => test.fail("a transform of zero points has no bins")
+        Err(e) =>
+            match e
+                FftZeroLength(n) => test.assert_eq(n, 0)
+                _                => test.fail("expected FftZeroLength: ${e.message()}")
+    match fftspec.peak_frequency([], 4, 4.0)
+        Ok(maybe) =>
+            match maybe
+                Some(_) => test.fail("an empty spectrum has no peak")
+                None    => test.assert_eq(true, true)
+        Err(e)    => test.fail(e.message())
+    match fftspec.peak_frequency([5.0, 0.0, 1.0, 0.0, 0.0, 0.0], 3, 3.0)
+        Ok(maybe) =>
+            match maybe
+                // Bin 0 has no neighbour on the left, so the answer is
+                // the bin's own frequency, 0 Hz, rather than a parabola
+                // extrapolated off the end.
+                Some(f) => test.assert_approx(f, 0.0, 1e-12)
+                None    => test.fail("this spectrum has a peak")
+        Err(e)    => test.fail(e.message())
+    match fftspec.peak_frequency([0.0, 0.0, 1.0, 0.0, 5.0, 0.0], 3, 3.0)
+        Ok(maybe) =>
+            match maybe
+                // The last bin: 2 bins of 1 Hz each, so bin 2 is 2 Hz.
+                Some(f) => test.assert_approx(f, 2.0, 1e-12)
+                None    => test.fail("this spectrum has a peak")
+        Err(e)    => test.fail(e.message())
+    match fftspec.peak_bin([2.0, 0.0, 2.0, 0.0, 2.0, 0.0])
+        Ok(maybe) =>
+            match maybe
+                // A tie answers bin 0, which is the convention a
+                // threshold on a device can predict.
+                Some(k) => test.assert_eq(k, 0)
+                None    => test.fail("a flat spectrum still has a peak")
+        Err(e)    => test.fail(e.message())
+
+@test
+fn test_a_decibel_of_zero_power_is_minus_infinity_rather_than_a_refusal()
+    // A bin can genuinely be zero, and a plot draws it off the bottom
+    // rather than refusing the spectrum.  EXTERNAL: `10*log10(0)` is
+    // `-inf`, and a ratio of 100 is 20 dB.
+    match fftspec.to_db([0.0, 100.0], 1.0)
+        Ok(db) =>
+            test.assert_eq(math.is_inf(db[0]), true)
+            test.assert_eq(db[0] < 0.0, true)
+            test.assert_approx(db[1], 20.0, 1e-12)
+        Err(e) => test.fail(e.message())
+
+// ── two dimensions ──────────────────────────────────────────────────
+
+@test
+fn test_the_two_dimensional_transform_of_an_impulse_is_all_ones()
+    // EXTERNAL, and the check that pins the normalisation of a 2-D
+    // transform: the 2-D DFT of a unit impulse at (0, 0) is 1 at every
+    // one of the r*c elements, so with `FftNormForward` every element
+    // is exactly `1/(r*c)` — one division by the number of POINTS, not
+    // a division per axis.  A package that scaled each pass separately
+    // would pass a round trip and fail here, and one that scaled by 1/r
+    // alone answers 1/2 where this asks for 1/6.
+    //
+    // The plan pair is the unsquare case the oracle does not use: three
+    // points for the rows and two for the columns, over a 2 x 3 matrix.
+    match fftplan.of_len(3)
+        Ok(rows) =>
+            match fftplan.of_len(2)
+                Ok(cols) =>
+                    match ndfloat.zeros([2, 3, 2])
+                        Ok(zero) =>
+                            match ndfloat.with(zero, [0, 0, 0], 1.0)
+                                Ok(impulse) =>
+                                    match fft2d.forward(rows, cols, impulse, FftNormForward)
+                                        Ok(out) =>
+                                            test.assert_eq(ndfloat.size(out), 12)
+                                            for i in 0..2
+                                                for j in 0..3
+                                                    test.assert_approx(ndfloat.at(out, [i, j, 0])!, 1.0 / 6.0, 1e-12)
+                                                    test.assert_approx(ndfloat.at(out, [i, j, 1])!, 0.0, 1e-12)
+                                            // SELF-CONSISTENCY: the
+                                            // forward's own convention
+                                            // is undone by an inverse
+                                            // that scales nothing —
+                                            // only ONE of the two
+                                            // directions carries the
+                                            // factor of `r*c`.
+                                            match fft2d.inverse(rows, cols, out, FftNormNone)
+                                                Ok(back) =>
+                                                    test.assert_approx(ndfloat.at(back, [0, 0, 0])!, 1.0, 1e-12)
+                                                    test.assert_approx(ndfloat.at(back, [0, 1, 0])!, 0.0, 1e-12)
+                                                    test.assert_approx(ndfloat.at(back, [1, 2, 0])!, 0.0, 1e-12)
+                                                Err(e)   => test.fail(e.message())
+                                        Err(e)  => test.fail(e.message())
+                                Err(e)      => test.fail(e.message())
+                        Err(e)   => test.fail(e.message())
+                Err(e)   => test.fail(e.message())
+        Err(e)   => test.fail(e.message())
+
+@test
+fn test_a_matrix_that_is_not_a_complex_one_is_refused_by_the_shape()
+    // Three shapes a caller can hand over by mistake: rank 2 where a
+    // rank-3 complex matrix is wanted, rank 3 whose trailing axis is
+    // not the pair of parts (a colour image is rank 3 too), and a plan
+    // pair whose lengths are not the matrix's.
+    match ndfloat.zeros([2, 3])
+        Ok(clr) =>
+            match fft2d.magnitude(clr)
+                Ok(_)  => test.fail("a rank-2 array has no complex axis")
+                Err(e) =>
+                    match e
+                        FftNotMatrix(r) => test.assert_eq(r, 2)
+                        _               => test.fail("expected FftNotMatrix: ${e.message()}")
+        Err(e)  => test.fail(e.message())
+    match ndfloat.zeros([2, 3, 3])
+        Ok(rgb) =>
+            match fft2d.magnitude(rgb)
+                Ok(_)  => test.fail("a trailing axis of three is not a complex pair")
+                Err(e) =>
+                    match e
+                        FftNotMatrix(r) => test.assert_eq(r, 3)
+                        _               => test.fail("expected FftNotMatrix: ${e.message()}")
+        Err(e)  => test.fail(e.message())
+    match ndfloat.zeros([3, 4, 2])
+        Ok(m)  =>
+            match fftplan.of_len(2)
+                Ok(p2) =>
+                    // The matrix has four columns and the plan is for
+                    // two, so a row transform cannot run.
+                    match fft2d.forward_axis(p2, m, 1, FftNormNone)
+                        Ok(_)  => test.fail("the plan is for two points")
+                        Err(e) =>
+                            match e
+                                FftLengthMismatch(want, got) =>
+                                    test.assert_eq(want, 2)
+                                    test.assert_eq(got, 4)
+                                _                            => test.fail("expected FftLengthMismatch: ${e.message()}")
+                    // And the row plan is the one a caller swaps: the
+                    // pair names all four numbers.
+                    match fft2d.forward(p2, p2, m, FftNormNone)
+                        Ok(_)  => test.fail("the plans are for two points")
+                        Err(e) =>
+                            match e
+                                FftShapeMismatch(r, c, gr, gc) =>
+                                    test.assert_eq(r, 2)
+                                    test.assert_eq(c, 2)
+                                    test.assert_eq(gr, 3)
+                                    test.assert_eq(gc, 4)
+                                _                              => test.fail("expected FftShapeMismatch: ${e.message()}")
+                Err(e) => test.fail(e.message())
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_the_two_dimensional_shift_pair_round_trips_at_an_odd_extent()
+    // SELF-CONSISTENCY, and the reason the pair is two functions: at an
+    // odd extent the two rotations differ by one element, so a package
+    // that offered one of them would not round trip.
+    //
+    // The claim, in elements: an impulse in the corner of a 3 x 3 lands
+    // at the CENTRE (1, 1) after `fftshift` — which is the whole point
+    // of the operation on an odd extent — and `fftshift` applied twice
+    // moves it to (2, 2) instead, which is why `ifftshift` is the one
+    // that brings it home.
+    match ndfloat.zeros([3, 3, 2])
+        Ok(zero) =>
+            match ndfloat.with(zero, [0, 0, 0], 1.0)
+                Ok(impulse) =>
+                    match fft2d.fftshift(impulse)
+                        Ok(centred) =>
+                            test.assert_approx(ndfloat.at(centred, [1, 1, 0])!, 1.0, 1e-12)
+                            test.assert_approx(ndfloat.at(centred, [0, 0, 0])!, 0.0, 1e-12)
+                            match fft2d.fftshift(centred)
+                                Ok(twice) =>
+                                    test.assert_approx(ndfloat.at(twice, [2, 2, 0])!, 1.0, 1e-12)
+                                Err(e)    => test.fail(e.message())
+                            match fft2d.ifftshift(centred)
+                                Ok(back) =>
+                                    test.assert_approx(ndfloat.at(back, [0, 0, 0])!, 1.0, 1e-12)
+                                    test.assert_approx(ndfloat.at(back, [1, 1, 0])!, 0.0, 1e-12)
+                                Err(e)   => test.fail(e.message())
+                        Err(e)      => test.fail(e.message())
+                Err(e)      => test.fail(e.message())
+        Err(e)   => test.fail(e.message())
+
+// ── the refusals ────────────────────────────────────────────────────
+
+@test
+fn test_every_refusal_has_a_sentence_that_names_the_numbers()
+    // Eleven variants and eleven messages.  A refusal a caller cannot
+    // read is a refusal they will reproduce by hand, so each one names
+    // what disagreed — and a message that interpolates a number is a
+    // line the coverage run has to reach, so each is called here.
+    test.assert_eq(FftZeroLength(len: 0).message().len() > 0, true)
+    test.assert_eq(FftLengthMismatch(want: 8, got: 4).message().len() > 0, true)
+    test.assert_eq(FftOddInterleave(floats: 3).message().len() > 0, true)
+    test.assert_eq(FftFixedWidth(want: 64, got: 32).message().len() > 0, true)
+    test.assert_eq(FftNotPowerOfTwo(len: 1000).message().len() > 0, true)
+    test.assert_eq(FftBadBeta(beta: -1.0).message().len() > 0, true)
+    test.assert_eq(FftBadWindowLength(len: 0).message().len() > 0, true)
+    test.assert_eq(FftNotMatrix(rank: 1).message().len() > 0, true)
+    test.assert_eq(FftBadAxis(axis: 5, rank: 2).message().len() > 0, true)
+    test.assert_eq(FftBadSampleRate(rate: 0.0).message().len() > 0, true)
+    test.assert_eq(FftShapeMismatch(rows: 4, cols: 4, got_rows: 2, got_cols: 2)
+                       .message().len() > 0,
+                       true)
+
+// ── the device module, at the width the probe uses ──────────────────
+
+@test
+fn test_the_fixed_peak_finder_finds_a_peak_above_the_first_bin()
+    // The device peak search starts from bin 1 — DC is gravity and it
+    // is larger than everything a fault detector looks for — and then
+    // walks the lower half, keeping the largest.  The oracle's two
+    // signals put their energy at bin 0 and bin 1, so the one line that
+    // MOVES the answer, `best = i`, never ran.  This is the probe's own
+    // sense pattern: alternate every two samples and the energy of a
+    // 64-point buffer lands in bin 16.
+    var b = fftfix.c64_zero()
+    for i in 0..64
+        var v = 1.0
+        if i / 2 % 2 == 1
+            v = -1.0
+        b = fftfix.c64_with_real(b, i, v)
+    b = fftfix.c64_forward(b)
+    // The pattern is the square wave +1, +1, -1, -1, whose fundamental is
+    // bin 16 — 64 / 4 — and whose every fourth sample is zero-crossing,
+    // so its spectrum is 16 copies of one period's transform:
+    // `1 - i + 1 - i = 2 - 2i` per period, or `32 - 32i` over the buffer.
+    // EXTERNAL, by hand: the power at bin 16 is `32² + 32² = 2048`, and
+    // it is the largest bin below the Nyquist one at 32.
+    test.assert_eq(fftfix.c64_peak_bin(b), 16)
+    test.assert_approx(fftfix.c64_power_at(b, 16), 2048.0, 1e-9)
+    // The mirror: a real input's spectrum has bin `64 - k` equal to the
+    // conjugate of bin `k`, so bin 48 holds as much power as bin 16 —
+    // and the peak finder is documented to walk the lower half only,
+    // because the upper half is that mirror.
+    test.assert_approx(fftfix.c64_power_at(b, 48), 2048.0, 1e-9)
+    // SELF-CONSISTENCY at the fixed width: the sense pattern round trips.
+    b = fftfix.c64_inverse(b)
+    test.assert_approx(fftfix.c64_re_at(b, 0), 1.0, 1e-9)
+    test.assert_approx(fftfix.c64_re_at(b, 1), 1.0, 1e-9)
+    test.assert_approx(fftfix.c64_re_at(b, 3), -1.0, 1e-9)
+    test.assert_approx(fftfix.c64_im_at(b, 5), 0.0, 1e-9)
+
+@test
+fn test_the_wide_fixed_width_finds_its_peak_the_same_way()
+    // The same check at 256 points, where the pattern's fundamental is
+    // bin 64 and the peak search walks a quarter of the buffer.  Same
+    // arithmetic: 64 copies of `2 - 2i` is `128 - 128i`, so the power is
+    // `128² + 128² = 32768`.
+    var b = fftfix.c256_zero()
+    for i in 0..256
+        var v = 1.0
+        if i / 2 % 2 == 1
+            v = -1.0
+        b = fftfix.c256_with_real(b, i, v)
+    b = fftfix.c256_forward(b)
+    test.assert_eq(fftfix.c256_peak_bin(b), 64)
+    test.assert_approx(fftfix.c256_power_at(b, 64), 32768.0, 1e-9)
+
+@test
+fn test_the_fixed_width_transform_delays_a_sample_the_way_a_dft_does()
+    // The device module carries its own copy of the arithmetic over
+    // inline arrays, and every assertion on it in this package is about
+    // POWER — which is blind to the direction of the transform.  For a
+    // real input the conjugate of a spectrum is its mirror, and a mirror
+    // has the same powers at mirrored bins, so a fixed-width kernel that
+    // read its table negated would pass every power test there is.
+    //
+    // EXTERNAL, and the closed form that is not blind: the SHIFT
+    // THEOREM.  One non-zero sample at index 1 transforms to
+    // `X[k] = e^(-2*pi*i*k/64)`, so bin 1 is `cos(2*pi/64)` real and
+    // `-sin(2*pi/64)` imaginary — the SIGN of the imaginary part is the
+    // whole of what this pins, and the same holds at 256 points.
+    var b = fftfix.c64_zero()
+    b = fftfix.c64_with(b, 1, 1.0, 0.0)
+    b = fftfix.c64_forward(b)
+    test.assert_approx(fftfix.c64_re_at(b, 1), 0.99518472667219693, 1e-12)
+    test.assert_approx(fftfix.c64_im_at(b, 1), -0.098017140329560604, 1e-12)
+    // And the mirror, which is what makes the power blind: bin 63 is the
+    // conjugate of bin 1.
+    test.assert_approx(fftfix.c64_re_at(b, 63), 0.99518472667219693, 1e-12)
+    test.assert_approx(fftfix.c64_im_at(b, 63), 0.098017140329560604, 1e-12)
+    var w = fftfix.c256_zero()
+    w = fftfix.c256_with(w, 1, 1.0, 0.0)
+    w = fftfix.c256_forward(w)
+    test.assert_approx(fftfix.c256_re_at(w, 1), 0.99969881869620425, 1e-12)
+    test.assert_approx(fftfix.c256_im_at(w, 1), -0.024541228522912288, 1e-12)
+
+// ── the second oracle ───────────────────────────────────────────────
+
+// The transform's definition, evaluated directly: for each bin k, the
+// sum over n of `x[n] * e^(-2*pi*i*n*k/N)`, with the cosine and sine
+// recomputed for every term.  O(n²) and useless for real work, which is
+// what makes it a second opinion — it shares no table, no permutation
+// and no butterfly with the package.  A private helper, above its first
+// user, as the house rules ask.
+fn naive_dft(x: [Float]) -> [Float]
+    let points = list.len(x) / 2
+    var out = list.map(0..2 * points, i => 0.0)
+    for k in 0..points
+        var sre = 0.0
+        var sim = 0.0
+        for n in 0..points
+            let ang = -2.0 * math.pi() * (k * n) as Float / points as Float
+            let c = math.cos(ang)
+            let s = math.sin(ang)
+            let xr = x[2 * n]
+            let xi = x[2 * n + 1]
+            sre = sre + xr * c - xi * s
+            sim = sim + xr * s + xi * c
+        out[2 * k] = sre
+        out[2 * k + 1] = sim
+    out

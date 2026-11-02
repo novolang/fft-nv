@@ -1,8 +1,5 @@
 // fftspec — what a notebook does with a spectrum after it has one.
 //
-// Every body is a `todo()`.  The signatures are the design, and the
-// compiler checks them as claims; see the README for the stamp.
-//
 // NONE OF THIS IS A TRANSFORM.  Every function here takes an
 // interleaved buffer that a transform already produced and answers
 // something a plot or a threshold wants: a magnitude, a power, a phase,
@@ -19,6 +16,48 @@
 // and `fftwin.noise_gain` are where the number comes from, and passing
 // 1.0 means "I did not window" and is a perfectly good answer.
 
+// ── private helpers ──────────────────────────────────────────────────
+
+use fftfault
+
+// The squared magnitude of one interleaved bin: `re * re + im * im`.
+@tier(app)
+fn bin_power(spectrum: [Float], k: Int) -> Float
+    spectrum[2 * k] * spectrum[2 * k] + spectrum[2 * k + 1] * spectrum[2 * k + 1]
+
+// The interleaved buffer rotated so that bin `i` comes from bin
+// `(i - shift) mod bins` — numpy's `roll` by `shift`, in bins.
+//
+// One helper for both shifts because the two are the same rotation
+// with opposite signs, and the sign is the only thing the two public
+// functions disagree about.  The double modulo is for the negative
+// case: `-1 % 3` is `-1` in this language as in the ones numpy is
+// written in, and the second modulo brings it back into range.
+@tier(app)
+fn rolled(spectrum: [Float], shift: Int) -> [Float]
+    let bins = list.len(spectrum) / 2
+    var out = list.map(0..list.len(spectrum), i => 0.0)
+    for i in 0..bins
+        let src = ((i - shift) % bins + bins) % bins
+        out[2 * i] = spectrum[2 * src]
+        out[2 * i + 1] = spectrum[2 * src + 1]
+    out
+
+// The magnitude of one interleaved bin.
+@tier(app)
+fn bin_magnitude(spectrum: [Float], k: Int) -> Float
+    math.sqrt(bin_power(spectrum, k))
+
+// The magnitude check every function here owes, in the same order the
+// complex transform uses: an odd float count is the layout mistake and
+// nothing else can be said about the buffer.
+@tier(app)
+fn interleaved_bins(spectrum: [Float]) -> Result<Int, FftFault>
+    let floats = list.len(spectrum)
+    if floats % 2 != 0
+        return Err(FftOddInterleave(floats))
+    Ok(floats / 2)
+
 // The magnitude of each bin: the square root of `re² + im²`.
 //
 // `FftOddInterleave` for a buffer with an odd number of floats.
@@ -31,16 +70,20 @@
 //         Ok(m)  => println("${m[0]}")   // 5
 //         Err(e) => println(e.message())
 // ```
-pub fn magnitude(spectrum: [Float]) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftspec.magnitude")
+pub @tier(app)
+fn magnitude(spectrum: [Float]) -> Result<[Float], FftFault> []
+    let bins = interleaved_bins(spectrum)!
+    Ok([bin_magnitude(spectrum, k) for k in 0..bins])
 
 // The squared magnitude of each bin: `re² + im²`, with no square root.
 //
 // Beside `magnitude` because a threshold compared against a squared
 // threshold is the same test for half the work, and because a
 // comparison of powers never needs the root at all.
-pub fn magnitude_squared(spectrum: [Float]) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftspec.magnitude_squared")
+pub @tier(app)
+fn magnitude_squared(spectrum: [Float]) -> Result<[Float], FftFault> []
+    let bins = interleaved_bins(spectrum)!
+    Ok([bin_power(spectrum, k) for k in 0..bins])
 
 // The phase of each bin, in radians in `(-π, π]`.
 //
@@ -49,8 +92,13 @@ pub fn magnitude_squared(spectrum: [Float]) -> Result<[Float], FftFault> []
 // than an infinity.  A bin that is exactly zero has no phase and
 // answers 0, which is a convention rather than a fact and is what numpy
 // does.
-pub fn phase(spectrum: [Float]) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftspec.phase")
+pub @tier(app)
+fn phase(spectrum: [Float]) -> Result<[Float], FftFault> []
+    let bins = interleaved_bins(spectrum)!
+    // `atan2` answers 0 for the pair `(0, 0)` on every platform this
+    // runs on, which is the convention the doc block promises — and it
+    // is a convention, since a zero bin has no angle to report.
+    Ok([math.atan2(spectrum[2 * k + 1], spectrum[2 * k]) for k in 0..bins])
 
 // The power spectrum: squared magnitude, scaled for the transform
 // length and the window's gain.
@@ -70,8 +118,30 @@ pub fn phase(spectrum: [Float]) -> Result<[Float], FftFault> []
 //         Ok(p)  => println("${p[0]}")
 //         Err(e) => println(e.message())
 // ```
-pub fn power(spectrum: [Float], points: Int, window_gain: Float) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftspec.power")
+pub @tier(app)
+fn power(spectrum: [Float], points: Int, window_gain: Float) -> Result<[Float], FftFault> []
+    if points <= 0
+        return Err(FftZeroLength(points))
+    // `not (gain > 0.0)` so that a NaN gain is refused with the other
+    // non-positive ones rather than dividing every bin into a NaN.
+    if not window_gain > 0.0
+        return Err(FftBadSampleRate(window_gain))
+    let bins = interleaved_bins(spectrum)!
+    // THE CONVENTION, IN ONE LINE: squared magnitude, divided by the
+    // transform length and by the gain.
+    //
+    // The length is what makes each bin a MEAN SQUARE rather than a
+    // sum, and it is what makes the spectrum's own sum mean something:
+    // with a gain of one, `sum of the power spectrum` is the mean
+    // square of the samples, which is Parseval's identity read
+    // sideways.  The gain then divides out whatever the window did to
+    // the amplitude — and note that the two gains are not
+    // interchangeable here: dividing by the coherent gain makes a
+    // tone's amplitude right, dividing by the noise gain makes
+    // broadband power right, and this function cannot tell which the
+    // caller is measuring.  That is why the number is an argument.
+    let divisor = points as Float * window_gain
+    Ok([bin_power(spectrum, k) / divisor for k in 0..bins])
 
 // A power in decibels relative to a reference: `10 log10(p / reference)`.
 //
@@ -84,8 +154,14 @@ pub fn power(spectrum: [Float], points: Int, window_gain: Float) -> Result<[Floa
 // genuinely be zero and a plot draws it off the bottom.
 //
 // `FftBadSampleRate` for a reference that is zero or negative.
-pub fn to_db(power_values: [Float], reference: Float) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftspec.to_db")
+pub @tier(app)
+fn to_db(power_values: [Float], reference: Float) -> Result<[Float], FftFault> []
+    if not reference > 0.0
+        return Err(FftBadSampleRate(reference))
+    // A zero power is `log10(0)`, which is `-infinity` rather than an
+    // error: it is a real reading off a real spectrum, and a plot puts
+    // it at the bottom of the axis.
+    Ok([10.0 * math.log10(p / reference) for p in power_values])
 
 // The spectrum rotated so that the zero-frequency bin is in the middle.
 //
@@ -95,8 +171,13 @@ pub fn to_db(power_values: [Float], reference: Float) -> Result<[Float], FftFaul
 // discontinuity in the middle of it.  This moves them to the front.
 //
 // `FftOddInterleave` for a buffer with an odd number of floats.
-pub fn fftshift(spectrum: [Float]) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftspec.fftshift")
+pub @tier(app)
+fn fftshift(spectrum: [Float]) -> Result<[Float], FftFault> []
+    let bins = interleaved_bins(spectrum)!
+    // Half the bins, rounded down, which is the rotation that puts the
+    // first negative-frequency bin at index 1 and the zero bin in the
+    // middle.
+    Ok(rolled(spectrum, bins / 2))
 
 // The inverse of `fftshift`.
 //
@@ -104,8 +185,24 @@ pub fn fftshift(spectrum: [Float]) -> Result<[Float], FftFault> []
 // differ by one, and a package that offered only one of them would
 // round-trip wrongly for every odd length.  numpy makes the same
 // distinction and for the same reason.
-pub fn ifftshift(spectrum: [Float]) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftspec.ifftshift")
+pub @tier(app)
+fn ifftshift(spectrum: [Float]) -> Result<[Float], FftFault> []
+    let bins = interleaved_bins(spectrum)!
+    // The same rotation the other way — numpy's `roll(x, -n // 2)` —
+    // and only for an EVEN number of bins is it the negative of the
+    // other one.  For an odd count the two halves are a bin apart,
+    // which is what makes the pair invert each other at every length
+    // and why one function could not serve both.
+    Ok(rolled(spectrum, 0 - bins / 2))
+
+// The bin index `i` of a full transform as a signed multiple of the
+// bin width: `i` below the halfway mark, `i - points` at and above it.
+@tier(app)
+fn bin_frequency(i: Int, points: Int) -> Float
+    if i < (points + 1) / 2
+        i as Float
+    else
+        (i - points) as Float
 
 // The frequency of each bin of a FULL complex transform, in hertz.
 //
@@ -124,8 +221,19 @@ pub fn ifftshift(spectrum: [Float]) -> Result<[Float], FftFault> []
 //         Ok(f)  => println("${f[3]}")   // -1
 //         Err(e) => println(e.message())
 // ```
-pub fn fftfreq(points: Int, rate: Float) -> Result<[Float], FftFault> []
-    todo("fft-nv.fftspec.fftfreq")
+pub @tier(app)
+fn fftfreq(points: Int, rate: Float) -> Result<[Float], FftFault> []
+    if not rate > 0.0
+        return Err(FftBadSampleRate(rate))
+    if points <= 0
+        return Err(FftZeroLength(points))
+    let step = rate / points as Float
+    // Positive frequencies first — bins 0 through `(points + 1) / 2 - 1`
+    // — and then the negative ones, bin `i` above the halfway mark
+    // being bin `i - points`.  For four points at 4 Hz that is 0, 1, -2,
+    // -1; the Nyquist bin is the `points / 2`-th and comes out negative,
+    // which is the sign numpy gives it too.
+    Ok([bin_frequency(i, points) * step for i in 0..points])
 
 // The index of the largest-magnitude bin, and `None` for an empty
 // spectrum.
@@ -134,8 +242,23 @@ pub fn fftfreq(points: Int, rate: Float) -> Result<[Float], FftFault> []
 // rather than a sentinel because -1 is an index somebody will use.
 //
 // `FftOddInterleave` for a buffer with an odd number of floats.
-pub fn peak_bin(spectrum: [Float]) -> Result<?Int, FftFault> []
-    todo("fft-nv.fftspec.peak_bin")
+pub @tier(app)
+fn peak_bin(spectrum: [Float]) -> Result<?Int, FftFault> []
+    let bins = interleaved_bins(spectrum)!
+    if bins == 0
+        return Ok(None)
+    var best = 0
+    var best_power = bin_power(spectrum, 0)
+    for k in 1..bins
+        let p = bin_power(spectrum, k)
+        // Strictly greater, so a tie answers the FIRST of the equal
+        // bins rather than the last: a flat spectrum then reports DC
+        // rather than Nyquist, which is the choice a caller can
+        // predict.
+        if p > best_power
+            best_power = p
+            best = k
+    Ok(Some(best))
 
 // The peak's frequency refined by fitting a parabola through the peak
 // bin and its two neighbours.
@@ -150,5 +273,34 @@ pub fn peak_bin(spectrum: [Float]) -> Result<?Int, FftFault> []
 // `FftBadSampleRate` for a non-positive rate.  A peak at bin 0 or at
 // the last bin has no neighbour on one side and answers the bin's own
 // frequency rather than extrapolating.
-pub fn peak_frequency(spectrum: [Float], points: Int, rate: Float) -> Result<?Float, FftFault> []
-    todo("fft-nv.fftspec.peak_frequency")
+pub @tier(app)
+fn peak_frequency(spectrum: [Float], points: Int, rate: Float) -> Result<?Float, FftFault> []
+    if not rate > 0.0
+        return Err(FftBadSampleRate(rate))
+    if points <= 0
+        return Err(FftZeroLength(points))
+    let bins = interleaved_bins(spectrum)!
+    let step = rate / points as Float
+    let maybe = peak_bin(spectrum)!
+    match maybe
+        None    => Ok(None)
+        Some(k) =>
+            if k <= 0 or k >= bins - 1
+                // An edge bin has one neighbour and no parabola: the
+                // answer is the bin's own frequency rather than a
+                // guess extrapolated off the end of the spectrum.
+                Ok(Some(k as Float * step))
+            else
+                // The vertex of the parabola through `(k-1, a)`,
+                // `(k, b)`, `(k+1, c)`: `k + (a - c) / (2(a - 2b + c))`
+                // bins.  A flat top makes the denominator zero, and a
+                // peak with a flat top is a peak ON the bin, so the
+                // answer is the bin itself.
+                let a = bin_magnitude(spectrum, k - 1)
+                let b = bin_magnitude(spectrum, k)
+                let c = bin_magnitude(spectrum, k + 1)
+                let denom = a - 2.0 * b + c
+                var delta = 0.0
+                if denom != 0.0
+                    delta = 0.5 * (a - c) / denom
+                Ok(Some((k as Float + delta) * step))
