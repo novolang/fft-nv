@@ -203,21 +203,6 @@ const FFTFIX_C64_SCALE = 0.015625
 
 const FFTFIX_C256_SCALE = 0.00390625
 
-// The bit reversal an `nbits`-wide index needs: the decimation-in-time
-// transform reads its input in this order, so this is the first thing
-// every kernel below does.
-//
-// A counted `for` and not a `while`, because a `while` is not a shape
-// the embedded tier admits (SPEC 12.4) and the count here is the
-// argument.
-fn bitrev(x: Int, nbits: Int) -> Int
-    var v = x
-    var r = 0
-    for _ in 0..nbits
-        r = (r << 1) | (v & 1)
-        v = v >> 1
-    r
-
 // ── 64 points ───────────────────────────────────────────────────────
 
 // A zeroed 64-point buffer.
@@ -381,7 +366,7 @@ fn c64_run(b: FftC64) -> FftC64
     let tw = tw64()
     var out = c64_zero()
     for i in 0..FFTFIX_C64_POINTS
-        let j = bitrev(i, 6)
+        let j = bits.reverse(i, 6)
         out.set_pair(j, b.re[i], b.im[i])
     var span = 2
     for _ in 0..6
@@ -553,7 +538,7 @@ fn c256_run(b: FftC256) -> FftC256
     let tw = tw256()
     var out = c256_zero()
     for i in 0..FFTFIX_C256_POINTS
-        let j = bitrev(i, 8)
+        let j = bits.reverse(i, 8)
         out.set_pair(j, b.re[i], b.im[i])
     var span = 2
     for _ in 0..8

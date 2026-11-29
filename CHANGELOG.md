@@ -4,6 +4,14 @@ Every published version, newest first. This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- Internal: the bit reversal of the radix-2 permutation and of the fixed-point kernels calls `bits.reverse`, and the number of stages of a power-of-two length is `bits.bit_len(n) - 1`, in place of the private `bitrev` of `fftplan` and `fftfix` and the private `ilog2`. No public signature and no answer changed; the device probe image is 112 bytes smaller.
+
+This release requires novo 0.26.3 or later.
+
 ## 0.1.0 — 2026-10-11
 
 The **implementation**. Every body under `src/` lands, and

@@ -152,27 +152,6 @@ const FFT_NAIVE_DFT_LIMIT = 256
 fn zeros(n: Int) -> [Float]
     list.map(0..n, i => 0.0)
 
-// The number of bits in `n`, which is a power of two.
-@tier(app)
-fn ilog2(n: Int) -> Int
-    var v = n
-    var count = 0
-    while v > 1
-        v = v >> 1
-        count = count + 1
-    count
-
-// The `nbits`-wide bit reversal of `x`: what turns the natural order
-// into the order the radix-2 butterflies read.
-@tier(app)
-fn bitrev(x: Int, nbits: Int) -> Int
-    var v = x
-    var r = 0
-    for _ in 0..nbits
-        r = (r << 1) | (v & 1)
-        v = v >> 1
-    r
-
 // The smallest prime factor of `n`, which is `n` itself when it is
 // prime.
 @tier(app)
@@ -201,10 +180,10 @@ fn twiddle_table(n: Int) -> [Float]
 // `perm[i]` is where input `i` goes.
 @tier(app)
 fn bit_permutation(n: Int) -> [Int]
-    let nbits = ilog2(n)
+    let nbits = bits.bit_len(n) - 1
     var out = list.map(0..n, i => 0)
     for i in 0..n
-        out[i] = bitrev(i, nbits)
+        out[i] = bits.reverse(i, nbits)
     out
 
 // The radix-2 kernel: decimation in time over a bit-reversed copy of
@@ -220,10 +199,10 @@ fn bit_permutation(n: Int) -> [Int]
 // twice, once over a list and once over an inline array.
 @tier(app)
 fn radix2_run(buf: [Float], n: Int, tw: [Float], off: Int, forward: Bool) -> [Float]
-    let nbits = ilog2(n)
+    let nbits = bits.bit_len(n) - 1
     var out = zeros(2 * n)
     for i in 0..n
-        let j = bitrev(i, nbits)
+        let j = bits.reverse(i, nbits)
         out[2 * j] = buf[2 * i]
         out[2 * j + 1] = buf[2 * i + 1]
     var span = 2
@@ -437,7 +416,7 @@ fn run(p: FftPlan, buf: [Float], forward: Bool) -> [Float]
 fn half_plan(p: FftPlan) -> FftPlan
     let m = p.points / 2
     if is_power_of_two(m)
-        return FftPlan { points: m, algo: FftRadix2(ilog2(m)),
+        return FftPlan { points: m, algo: FftRadix2(bits.bit_len(m) - 1),
                          twiddles: stride_table(p.twiddles, 2, m),
                          perm: bit_permutation(m) }
     let fac = factors(m)
@@ -486,7 +465,7 @@ fn of_len(points: Int) -> Result<FftPlan, FftFault> []
     if points <= 0
         return Err(FftZeroLength(points))
     if is_power_of_two(points)
-        return Ok(FftPlan { points: points, algo: FftRadix2(ilog2(points)),
+        return Ok(FftPlan { points: points, algo: FftRadix2(bits.bit_len(points) - 1),
                             twiddles: twiddle_table(points),
                             perm: bit_permutation(points) })
     let fac = factors(points)
